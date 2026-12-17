@@ -11,6 +11,12 @@ On x86-64, CMake builds with GCC or Clang select the matrix kernel at runtime.
 They use AVX-512 or AVX2 with FMA on supported CPUs and retain the baseline
 kernel for other x86-64 CPUs.
 
+The end-to-end training pipeline will be released in a separate repository once it has been cleaned up. 
+An earlier version of the pipeline, used for Dou Dizhu, is available at 
+[AtaraxosAI/doudizhu](https://github.com/AtaraxosAI/doudizhu). 
+Mahjong training follows a recipe similar to the default hyperparameters in the 
+[FTT paper](https://arxiv.org/abs/2611.35759).
+
 ## Model packages
 
 All bindings read the same [`mikiri_v1` format](spec/format_v1.md).
