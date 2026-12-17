@@ -1,0 +1,23 @@
+{
+  "name": "@miai/mikiri-web",
+  "version": "1.0.0",
+  "license": "MIT",
+  "description": "Zero-dependency WebGPU + WASM SIMD128 browser inference SDK for Mikiri.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./worker": "./src/worker.ts",
+    "./safetensors": "./src/safetensors.ts",
+    "./webgpu": "./src/webgpu_backend.ts",
+    "./opfs": "./src/opfs_cache.ts",
+    "./wgsl": "./wgsl/mikiri_v1.wgsl"
+  },
+  "scripts": {
+    "test": "node --test tests/mikiri_web.test.ts",
+    "build:js": "tsc -p tsconfig.build.json",
+    "build:wasm": "bash build_wasm.sh"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  }
+}
