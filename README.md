@@ -10,6 +10,7 @@ To play or review a game, open [Miai Mahjong](https://riichi.miai.moe/) or
 On x86-64, CMake builds with GCC or Clang select the matrix kernel at runtime.
 They use AVX-512 or AVX2 with FMA on supported CPUs and retain the baseline
 kernel for other x86-64 CPUs.
+On AArch64, including Apple Silicon, GCC and Clang builds use a NEON kernel.
 
 The end-to-end training pipeline will be released in a separate repository once it has been cleaned up. 
 An earlier version of the pipeline, used for Dou Dizhu, is available at 

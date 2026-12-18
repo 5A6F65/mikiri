@@ -8,6 +8,8 @@
 #include <immintrin.h>
 #elif defined(__wasm_simd128__)
 #include <wasm_simd128.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 namespace mikiri {
@@ -373,6 +375,109 @@ void gemm_nt_f32_bf16_impl(
             c0[n] = add_to_c ? (c0[n] + r + bv_bias) : (r + bv_bias);
         }
     }
+}
+
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+// AArch64 (Apple Silicon and others). The same Rows x Columns register tile as the AVX-512 kernels: each
+// accumulator holds four partial sums of one dot product, each activation vector is reused across Columns
+// and each widened weight vector across Rows. A 4 x 4 tile keeps 16 independent FMA chains in flight.
+inline float32x4_t widen_bf16x4(uint16x4_t bits) {
+    return vreinterpretq_f32_u32(vshll_n_u16(bits, 16));
+}
+
+struct F32Weights {
+    using Element = float;
+    static float32x4_t load(const float* p) { return vld1q_f32(p); }
+    static float scalar(float v) { return v; }
+};
+
+struct BF16Weights {
+    using Element = uint16_t;
+    static float32x4_t load(const uint16_t* p) { return widen_bf16x4(vld1_u16(p)); }
+    static float scalar(uint16_t v) { return bf16_to_f32(v); }
+};
+
+template<class W, int Rows, int Columns>
+inline void neon_tile(
+    int32_t N, int32_t K, const float* A, const typename W::Element* B,
+    const float* bias, float* C, bool add_to_c
+) {
+    float32x4_t sums[Rows][Columns];
+    for (int i = 0; i < Rows; ++i) {
+        for (int j = 0; j < Columns; ++j) sums[i][j] = vdupq_n_f32(0.0f);
+    }
+    int32_t k = 0;
+    for (; k + 4 <= K; k += 4) {
+        float32x4_t x[Rows];
+        for (int i = 0; i < Rows; ++i) x[i] = vld1q_f32(A + static_cast<size_t>(i) * K + k);
+        for (int j = 0; j < Columns; ++j) {
+            const float32x4_t w = W::load(B + static_cast<size_t>(j) * K + k);
+            for (int i = 0; i < Rows; ++i) sums[i][j] = vfmaq_f32(sums[i][j], x[i], w);
+        }
+    }
+    float dots[Rows][Columns];
+    for (int i = 0; i < Rows; ++i) {
+        for (int j = 0; j < Columns; ++j) dots[i][j] = vaddvq_f32(sums[i][j]);
+    }
+    for (; k < K; ++k) {
+        for (int j = 0; j < Columns; ++j) {
+            const float w = W::scalar(B[static_cast<size_t>(j) * K + k]);
+            for (int i = 0; i < Rows; ++i) dots[i][j] += A[static_cast<size_t>(i) * K + k] * w;
+        }
+    }
+    for (int i = 0; i < Rows; ++i) {
+        for (int j = 0; j < Columns; ++j) {
+            const float offset = bias ? bias[j] : 0.0f;
+            float& out = C[static_cast<size_t>(i) * N + j];
+            out = add_to_c ? out + (dots[i][j] + offset) : dots[i][j] + offset;
+        }
+    }
+}
+
+template<class W, int Rows>
+void neon_rows(
+    int32_t N, int32_t K, const float* A, const typename W::Element* B,
+    const float* bias, float* C, bool add_to_c
+) {
+    constexpr int columns = 4;
+    int32_t n = 0;
+    for (; n + columns <= N; n += columns) {
+        neon_tile<W, Rows, columns>(N, K, A, B + static_cast<size_t>(n) * K, bias ? bias + n : nullptr, C + n, add_to_c);
+    }
+    for (; n < N; ++n) {
+        neon_tile<W, Rows, 1>(N, K, A, B + static_cast<size_t>(n) * K, bias ? bias + n : nullptr, C + n, add_to_c);
+    }
+}
+
+template<class W>
+void neon_gemm(
+    int32_t M, int32_t N, int32_t K,
+    const float* A, const typename W::Element* B, const float* bias, float* C, bool add_to_c
+) {
+    for (; M >= 4; M -= 4) {
+        neon_rows<W, 4>(N, K, A, B, bias, C, add_to_c);
+        A += 4 * static_cast<size_t>(K);
+        C += 4 * static_cast<size_t>(N);
+    }
+    switch (M) {
+        case 3: neon_rows<W, 3>(N, K, A, B, bias, C, add_to_c); break;
+        case 2: neon_rows<W, 2>(N, K, A, B, bias, C, add_to_c); break;
+        case 1: neon_rows<W, 1>(N, K, A, B, bias, C, add_to_c); break;
+    }
+}
+
+void gemm_nt_f32_f32_impl(
+    int32_t M, int32_t N, int32_t K,
+    const float* A, const float* B, const float* bias, float* C, bool add_to_c
+) {
+    neon_gemm<F32Weights>(M, N, K, A, B, bias, C, add_to_c);
+}
+
+void gemm_nt_f32_bf16_impl(
+    int32_t M, int32_t N, int32_t K,
+    const float* A, const uint16_t* B, const float* bias, float* C, bool add_to_c
+) {
+    neon_gemm<BF16Weights>(M, N, K, A, B, bias, C, add_to_c);
 }
 
 #else
