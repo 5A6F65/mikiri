@@ -61,17 +61,48 @@ public:
     std::string decision_json(const uint8_t* mask) const;
 
 protected:
+    struct DistanceCacheKey {
+        std::array<int32_t, 34> hand34{};
+        std::array<uint16_t, 4> melds{65535, 65535, 65535, 65535};
+        int32_t meld_count = 0;
+        int32_t seat_wind = 0;
+        int32_t round_wind = 0;
+        int32_t kita_count = 0;
+        bool is_3p = false;
+
+        bool operator==(const DistanceCacheKey& other) const {
+            return meld_count == other.meld_count &&
+                   seat_wind == other.seat_wind &&
+                   round_wind == other.round_wind &&
+                   kita_count == other.kita_count &&
+                   is_3p == other.is_3p &&
+                   melds == other.melds &&
+                   hand34 == other.hand34;
+        }
+    };
+
+    struct DistanceCacheSlot {
+        DistanceCacheKey key{};
+        PrivateDistanceResult result{};
+        bool valid = false;
+    };
+
     RiichiTableState initial_state(int32_t players) const;
     const PrivateDistanceResult& ensure_distances();
-    void invalidate_distances() { dist_valid_ = false; }
+    void invalidate_distances() { active_dist_slot_ = -1; }
+    void clear_distance_cache() {
+        active_dist_slot_ = -1;
+        dist_cache_[0].valid = false;
+        dist_cache_[1].valid = false;
+    }
     void apply_event_to_state(const JsonValue& ev, RiichiTableState& st, bool& reset_ring, bool& emit_frame) const;
     std::string action_to_mjai_json(int32_t action_id, const RiichiTableState& st, bool for_live_reply) const;
 
     ProjectionConfig cfg_;
     std::array<int32_t, 4> weights_;
     RiichiTableState state_;
-    PrivateDistanceResult cached_dist_{};
-    bool dist_valid_ = false;
+    std::array<DistanceCacheSlot, 2> dist_cache_{};
+    int32_t active_dist_slot_ = -1;
 };
 
 struct SessionConfig : ProjectionConfig {
