@@ -235,7 +235,7 @@ If you use Miai in your research, please cite it as follows.
 ```bibtex
 @misc{fan2026miai,
   author       = {Fan, Zhiyuan and Chang, Lei and Farina, Gabriele},
-  title        = {{Mahjong AI Miai}},
+  title        = {{Miai: A Riichi Mahjong AI}},
   year         = {2026},
   howpublished = {GitHub repository},
   note         = {\url{https://github.com/nanomena/mikiri}}
