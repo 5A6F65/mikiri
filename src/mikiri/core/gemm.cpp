@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 #include <memory>
+#include <new>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -514,10 +515,12 @@ struct WeightCopies {
     }
 };
 
-// Never destroyed. A model owned by a static in another translation unit can be freed after this file's
-// statics, and its destructor still releases its storage here.
+// Built in static storage and never destroyed. A model owned by a static in another translation unit can be
+// freed after this file's statics, and its destructor still releases its storage here. Construction allocates
+// nothing, so a model destructor that runs while memory is exhausted cannot fail here.
 WeightCopies& weight_copies() {
-    static WeightCopies* registry = new WeightCopies();
+    alignas(WeightCopies) static unsigned char storage[sizeof(WeightCopies)];
+    static WeightCopies* registry = new (storage) WeightCopies();
     return *registry;
 }
 
