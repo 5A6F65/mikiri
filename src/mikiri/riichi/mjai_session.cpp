@@ -35,7 +35,40 @@ int32_t parse_ryukyoku_reason(std::string_view reason) {
     return END_EXHAUSTIVE;
 }
 
-int32_t viewer_best_claim_priority(const RiichiTableState& st, int32_t viewer, const PrivateDistanceResult& dist) {
+uint64_t filter_wait_mask_for_seat(
+    uint64_t raw_waits, const int32_t hand34[34], const SeatState& seat, bool is_3p
+) {
+    if (raw_waits == 0) return 0;
+    if (seat.meld_count == 0 && (!is_3p || seat.kita_count <= 0)) return raw_waits;
+    int32_t owned[34] = {};
+    for (int32_t m = 0; m < seat.meld_count; ++m) {
+        const MeldRecord& mr = seat.melds[m];
+        if (!mr.active) continue;
+        if (mr.is_chi) {
+            for (int32_t off = 0; off < 3; ++off) ++owned[mr.chi_low_type + off];
+        } else if (mr.target_type >= 0 && mr.target_type < 34) {
+            owned[mr.target_type] += mr.is_kan ? 4 : 3;
+        }
+    }
+    if (is_3p) {
+        owned[30] += std::max(seat.kita_count, 0);
+    }
+    uint64_t filtered = 0;
+    for (int32_t t = 0; t < 34; ++t) {
+        if (((raw_waits >> t) & 1ull) && (hand34[t] + owned[t] < 4)) {
+            filtered |= (uint64_t(1) << t);
+        }
+    }
+    return filtered;
+}
+
+uint64_t compute_seat_waits_current(const SeatState& seat, bool is_3p) {
+    int32_t h34[34] = {};
+    seat.fill_hand34(h34);
+    return filter_wait_mask_for_seat(compute_wait_mask(h34, is_3p), h34, seat, is_3p);
+}
+
+int32_t viewer_best_claim_priority(const RiichiTableState& st, int32_t viewer, uint64_t waits_current) {
     if (st.phase != PHASE_CLAIM_DISCARD && st.phase != PHASE_CLAIM_AFTER_KAN &&
         st.phase != PHASE_CLAIM_AFTER_KITA) {
         return 0;
@@ -45,7 +78,7 @@ int32_t viewer_best_claim_priority(const RiichiTableState& st, int32_t viewer, c
     if (ct < 0) return 0;
     const SeatState& vs = st.seats[viewer];
     const bool furiten = st.claim_viewer_was_furiten;
-    if (!furiten && ((dist.waits_current >> ct) & 1ull) && has_valid_yaku(st, viewer, ct, false)) return 3;  // RON
+    if (!furiten && ((waits_current >> ct) & 1ull) && has_valid_yaku(st, viewer, ct, false)) return 3;  // RON
     if (st.phase == PHASE_CLAIM_DISCARD && !vs.riichi && !vs.riichi_declared && st.live_wall > 0) {
         int32_t h34[34] = {};
         vs.fill_hand34(h34);
@@ -116,13 +149,17 @@ void remove_tile_from_hand(SeatState& seat, int32_t t37) {
     if (seat.hand37[t37] > 0) --seat.hand37[t37];
 }
 
-void update_discard_furiten(SeatState& seat, const PrivateDistanceResult& dist) {
+void update_discard_furiten(SeatState& seat, uint64_t waits_current) {
+    if (waits_current == 0) {
+        seat.furiten_by_discard = false;
+        return;
+    }
     uint64_t seen = 0;
     for (int32_t i = 0; i < seat.river_count; ++i) {
         const int32_t tt = tile37_to_type(seat.river[i].tile37);
         if (tt >= 0) seen |= (uint64_t(1) << tt);
     }
-    seat.furiten_by_discard = ((dist.waits_current & seen) != 0);
+    seat.furiten_by_discard = ((waits_current & seen) != 0);
 }
 
 }  // namespace
@@ -206,21 +243,36 @@ void MjaiSession::reset_hand_context() {
     source_position_ = 0;
     const uint8_t reset = 0xff;
     prefix_.update(&reset, 1);
-    invalidate_distances();
+    clear_distance_cache();
 }
 
 const PrivateDistanceResult& MjaiProjector::ensure_distances() {
-    if (!dist_valid_) {
-        const SeatState& vs = state_.seats[cfg_.seat];
-        int32_t h34[34] = {};
-        vs.fill_hand34(h34);
-        uint16_t melds[4] = {65535, 65535, 65535, 65535};
-        for (int32_t m = 0; m < vs.meld_count; ++m) melds[m] = vs.melds[m].packed;
-        cached_dist_ = compute_private_distances(
-            h34, melds, vs.meld_count, vs.seat_wind, state_.round_wind, state_.is_3p(), vs.kita_count);
-        dist_valid_ = true;
+    if (active_dist_slot_ >= 0) {
+        return dist_cache_[static_cast<size_t>(active_dist_slot_)].result;
     }
-    return cached_dist_;
+    const SeatState& vs = state_.seats[cfg_.seat];
+    DistanceCacheKey key{};
+    vs.fill_hand34(key.hand34.data());
+    for (int32_t m = 0; m < vs.meld_count; ++m) key.melds[m] = vs.melds[m].packed;
+    key.meld_count = vs.meld_count;
+    key.seat_wind = vs.seat_wind;
+    key.round_wind = state_.round_wind;
+    key.kita_count = vs.kita_count;
+    key.is_3p = state_.is_3p();
+
+    int32_t hand_size = 0;
+    for (int32_t c : key.hand34) hand_size += c;
+    const int32_t slot = (hand_size % 3 == 2) ? 1 : 0;
+    DistanceCacheSlot& entry = dist_cache_[static_cast<size_t>(slot)];
+    if (!entry.valid || !(entry.key == key)) {
+        entry.result = compute_private_distances(
+            key.hand34.data(), key.melds.data(), key.meld_count,
+            key.seat_wind, key.round_wind, key.is_3p, key.kita_count);
+        entry.key = key;
+        entry.valid = true;
+    }
+    active_dist_slot_ = slot;
+    return entry.result;
 }
 
 void MjaiProjector::project_current(int16_t* out_cells, uint8_t* out_mask) {
@@ -234,10 +286,11 @@ bool MjaiProjector::apply(const JsonValue& ev, bool& reset_ring) {
     apply_event_to_state(ev, state_, reset_ring, emit_frame);
     const auto& type = ev.at("type").as_string();
     if (reset_ring) {
-        invalidate_distances();
-    } else if (ev.has("actor") && !ev.at("actor").is_null() && ev.at("actor").as_i32() == cfg_.seat &&
-               (type == "tsumo" || type == "dahai" || type == "chi" || type == "pon" ||
-                type == "daiminkan" || type == "ankan" || type == "kakan" || type == "kita")) {
+        clear_distance_cache();
+    } else if (((type == "hora" || type == "ryukyoku") && ev.has("tehais")) ||
+               (ev.has("actor") && !ev.at("actor").is_null() && ev.at("actor").as_i32() == cfg_.seat &&
+                (type == "tsumo" || type == "dahai" || type == "chi" || type == "pon" ||
+                 type == "daiminkan" || type == "ankan" || type == "kakan" || type == "kita"))) {
         invalidate_distances();
     }
     return emit_frame && !state_.viewer_hand_incomplete;
@@ -375,13 +428,10 @@ void MjaiProjector::apply_event_to_state(
                 (type == "hora" || type == "chi" || type == "pon" || type == "daiminkan");
             if (!viewer_acted) {
                 const SeatState& vs = st.seats[cfg_.seat];
-                int32_t h34[34] = {};
-                vs.fill_hand34(h34);
-                uint16_t melds[4] = {65535, 65535, 65535, 65535};
-                for (int32_t m = 0; m < vs.meld_count; ++m) melds[m] = vs.melds[m].packed;
-                const auto dist = compute_private_distances(
-                    h34, melds, vs.meld_count, vs.seat_wind, st.round_wind, st.is_3p(), vs.kita_count);
-                const int32_t best_prio = viewer_best_claim_priority(st, cfg_.seat, dist);
+                const uint64_t waits_current = st.claim_viewer_was_furiten
+                    ? 0ull
+                    : compute_seat_waits_current(vs, st.is_3p());
+                const int32_t best_prio = viewer_best_claim_priority(st, cfg_.seat, waits_current);
                 const int32_t ct = tile37_to_type(st.claim_tile);
                 if (best_prio == 3) {
                     st.seats[cfg_.seat].furiten_by_pass = true;
@@ -473,13 +523,7 @@ void MjaiProjector::apply_event_to_state(
         st.claim_viewer_was_furiten =
             st.seats[cfg_.seat].furiten_by_discard || st.seats[cfg_.seat].furiten_by_pass;
         if (actor == cfg_.seat) {
-            int32_t h34[34] = {};
-            seat.fill_hand34(h34);
-            uint16_t melds[4] = {65535, 65535, 65535, 65535};
-            for (int32_t m = 0; m < seat.meld_count; ++m) melds[m] = seat.melds[m].packed;
-            const auto dist = compute_private_distances(
-                h34, melds, seat.meld_count, seat.seat_wind, st.round_wind, st.is_3p(), seat.kita_count);
-            update_discard_furiten(seat, dist);
+            update_discard_furiten(seat, compute_seat_waits_current(seat, st.is_3p()));
         } else if (tt >= 0) {
             // Only mark furiten_by_pass immediately when viewer completes without a legal RON window
             // (e.g. no yaku); if a legal RON window is open, furiten_by_pass is set when passing it.
@@ -488,11 +532,8 @@ void MjaiProjector::apply_event_to_state(
             vs.fill_hand34(h34);
             const uint64_t waits = compute_wait_mask(h34, st.is_3p());
             if ((waits >> tt) & 1ull) {
-                uint16_t melds[4] = {65535, 65535, 65535, 65535};
-                for (int32_t m = 0; m < vs.meld_count; ++m) melds[m] = vs.melds[m].packed;
-                const auto dist = compute_private_distances(
-                    h34, melds, vs.meld_count, vs.seat_wind, st.round_wind, st.is_3p(), vs.kita_count);
-                if (viewer_best_claim_priority(st, cfg_.seat, dist) != 3) {
+                const uint64_t waits_current = filter_wait_mask_for_seat(waits, h34, vs, st.is_3p());
+                if (viewer_best_claim_priority(st, cfg_.seat, waits_current) != 3) {
                     st.seats[cfg_.seat].furiten_by_pass = true;
                 }
             }
@@ -710,11 +751,8 @@ void MjaiProjector::apply_event_to_state(
             vs.fill_hand34(h34);
             const uint64_t waits = compute_wait_mask(h34, true);
             if ((waits >> 30) & 1ull) {
-                uint16_t melds[4] = {65535, 65535, 65535, 65535};
-                for (int32_t m = 0; m < vs.meld_count; ++m) melds[m] = vs.melds[m].packed;
-                const auto dist = compute_private_distances(
-                    h34, melds, vs.meld_count, vs.seat_wind, st.round_wind, true, vs.kita_count);
-                if (viewer_best_claim_priority(st, cfg_.seat, dist) != 3) {
+                const uint64_t waits_current = filter_wait_mask_for_seat(waits, h34, vs, true);
+                if (viewer_best_claim_priority(st, cfg_.seat, waits_current) != 3) {
                     st.seats[cfg_.seat].furiten_by_pass = true;
                 }
             }
@@ -1171,34 +1209,27 @@ SessionStepResult MjaiSession::probe_json(std::string_view mjai_json, bool with_
         throw std::runtime_error("mikiri::riichi: expected MJAI JSON object or array");
     }
 
-    RiichiTableState branch = state_;
-    const int32_t K = branch.keys();
-    const int32_t S = branch.slots();
-    const int32_t A = branch.actions();
+    MjaiProjector branch = static_cast<const MjaiProjector&>(*this);
+    const int32_t K = branch.state().keys();
+    const int32_t S = branch.state().slots();
+    const int32_t A = branch.state().actions();
 
     std::vector<int16_t> cells;
     std::vector<uint8_t> masks;
     int32_t frames = 0;
 
     for (const JsonValue* ev : events) {
-        bool reset_ring = false, emit_frame = false;
-        apply_event_to_state(*ev, branch, reset_ring, emit_frame);
+        bool reset_ring = false;
+        const bool emitted = branch.apply(*ev, reset_ring);
         if (reset_ring) {
             throw std::runtime_error("mikiri::riichi: probe_json cannot cross start_kyoku/start_game boundaries");
         }
-        if (emit_frame && !branch.viewer_hand_incomplete) {
-            const SeatState& vs = branch.seats[cfg_.seat];
-            int32_t h34[34] = {};
-            vs.fill_hand34(h34);
-            uint16_t melds[4] = {65535, 65535, 65535, 65535};
-            for (int32_t m = 0; m < vs.meld_count; ++m) melds[m] = vs.melds[m].packed;
-            auto dist = compute_private_distances(h34, melds, vs.meld_count, vs.seat_wind, branch.round_wind, branch.is_3p(), vs.kita_count);
+        if (emitted) {
             const size_t c_off = cells.size();
             const size_t m_off = masks.size();
             cells.resize(c_off + static_cast<size_t>(K) * S);
             masks.resize(m_off + static_cast<size_t>(A));
-            project_actor_observation(branch, cfg_.seat, dist, cells.data() + c_off);
-            compute_legal_mask(branch, cfg_.seat, dist, masks.data() + m_off);
+            branch.project_current(cells.data() + c_off, masks.data() + m_off);
             ++frames;
         }
     }
@@ -1208,7 +1239,7 @@ SessionStepResult MjaiSession::probe_json(std::string_view mjai_json, bool with_
     ForwardResult fwd;
     runner_.probe(ring_, cells.data(), masks.data(), frames, with_outcome, local_ws, fwd);
     return build_result_from_forward(
-        fwd, branch, masks.data() + static_cast<size_t>(frames - 1) * A, frames, false, nullptr);
+        fwd, branch.state(), masks.data() + static_cast<size_t>(frames - 1) * A, frames, false, nullptr);
 }
 
 bool MjaiSession::consume_pending_riichi_json(
@@ -1250,35 +1281,26 @@ void MjaiSession::project_probe_branch(
         throw std::runtime_error("mikiri::riichi: expected MJAI JSON object or array");
     }
 
-    RiichiTableState branch = state_;
-    const int32_t K = branch.keys();
-    const int32_t S = branch.slots();
-    const int32_t A = branch.actions();
+    MjaiProjector branch = static_cast<const MjaiProjector&>(*this);
+    const int32_t K = branch.state().keys();
+    const int32_t S = branch.state().slots();
+    const int32_t A = branch.state().actions();
 
     int32_t frames = 0;
     out_reset_ring = false;
     for (const JsonValue* ev : events) {
-        bool reset_ring = false, emit_frame = false;
-        apply_event_to_state(*ev, branch, reset_ring, emit_frame);
+        bool reset_ring = false;
+        const bool emitted = branch.apply(*ev, reset_ring);
         if (reset_ring) {
             throw std::runtime_error("mikiri::riichi: probe_json cannot cross start_kyoku/start_game boundaries");
         }
-        if (emit_frame && !branch.viewer_hand_incomplete) {
+        if (emitted) {
             if (frames >= max_frames) {
                 throw std::runtime_error("mikiri::riichi: probe branch exceeded max_frames buffer capacity");
             }
-            const SeatState& vs = branch.seats[cfg_.seat];
-            int32_t h34[34] = {};
-            vs.fill_hand34(h34);
-            uint16_t melds[4] = {65535, 65535, 65535, 65535};
-            for (int32_t m = 0; m < vs.meld_count; ++m) melds[m] = vs.melds[m].packed;
-            auto dist = compute_private_distances(h34, melds, vs.meld_count, vs.seat_wind, branch.round_wind, branch.is_3p(), vs.kita_count);
-            if (out_cells) {
-                project_actor_observation(branch, cfg_.seat, dist, out_cells + static_cast<size_t>(frames) * K * S);
-            }
-            if (out_masks) {
-                compute_legal_mask(branch, cfg_.seat, dist, out_masks + static_cast<size_t>(frames) * A);
-            }
+            branch.project_current(
+                out_cells ? out_cells + static_cast<size_t>(frames) * K * S : nullptr,
+                out_masks ? out_masks + static_cast<size_t>(frames) * A : nullptr);
             ++frames;
         }
     }
