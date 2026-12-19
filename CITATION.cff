@@ -1,0 +1,13 @@
+cff-version: 1.2.0
+message: "If you use Miai in your research, please cite it as follows."
+type: software
+title: "Mahjong AI Miai"
+authors:
+  - family-names: Fan
+    given-names: Zhiyuan
+  - family-names: Chang
+    given-names: Lei
+  - family-names: Farina
+    given-names: Gabriele
+date-released: 2026-12-17
+url: "https://github.com/nanomena/mikiri"
