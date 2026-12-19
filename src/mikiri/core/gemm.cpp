@@ -12,6 +12,16 @@
 #include <arm_neon.h>
 #endif
 
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(MIKIRI_ACCELERATE)
+#define MIKIRI_ACCELERATE 1
+#endif
+
+#if MIKIRI_ACCELERATE
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
+#include <vector>
+#endif
+
 namespace mikiri {
 namespace {
 
@@ -466,6 +476,51 @@ void neon_gemm(
     }
 }
 
+#if MIKIRI_ACCELERATE
+const float* widened_weights(const uint16_t* B, size_t count) {
+    // SGEMM needs FP32. Reuse the buffer across calls, but always read the current weights.
+    thread_local std::vector<float> scratch;
+    if (scratch.size() < count) scratch.resize(count);
+    for (size_t i = 0; i < count; ++i) scratch[i] = bf16_to_f32(B[i]);
+    return scratch.data();
+}
+
+void accelerate_gemm(
+    int32_t M, int32_t N, int32_t K,
+    const float* A, const float* B, const float* bias, float* C, bool add_to_c
+) {
+    if (M <= 0 || N <= 0) return;
+    if (K <= 0) {
+        for (int32_t m = 0; m < M; ++m) {
+            for (int32_t n = 0; n < N; ++n) {
+                float& out = C[static_cast<size_t>(m) * N + n];
+                const float offset = bias ? bias[n] : 0.0f;
+                out = add_to_c ? out + offset : offset;
+            }
+        }
+        return;
+    }
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, M, N, K, 1.0f, A, K, B, K, add_to_c ? 1.0f : 0.0f, C, N);
+    if (bias) {
+        for (int32_t m = 0; m < M; ++m) vDSP_vadd(C + static_cast<size_t>(m) * N, 1, bias, 1, C + static_cast<size_t>(m) * N, 1, N);
+    }
+}
+
+void gemm_nt_f32_f32_impl(
+    int32_t M, int32_t N, int32_t K,
+    const float* A, const float* B, const float* bias, float* C, bool add_to_c
+) {
+    accelerate_gemm(M, N, K, A, B, bias, C, add_to_c);
+}
+
+void gemm_nt_f32_bf16_impl(
+    int32_t M, int32_t N, int32_t K,
+    const float* A, const uint16_t* B, const float* bias, float* C, bool add_to_c
+) {
+    const size_t count = M > 0 && N > 0 && K > 0 ? static_cast<size_t>(N) * K : 0;
+    accelerate_gemm(M, N, K, A, count ? widened_weights(B, count) : nullptr, bias, C, add_to_c);
+}
+#else
 void gemm_nt_f32_f32_impl(
     int32_t M, int32_t N, int32_t K,
     const float* A, const float* B, const float* bias, float* C, bool add_to_c
@@ -479,6 +534,7 @@ void gemm_nt_f32_bf16_impl(
 ) {
     neon_gemm<BF16Weights>(M, N, K, A, B, bias, C, add_to_c);
 }
+#endif
 
 #else
 void gemm_nt_f32_f32_impl(

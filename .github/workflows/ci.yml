@@ -37,7 +37,9 @@ jobs:
         run: |
           cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release
           cmake --build build/release
-          c++ -std=c++17 -O2 -Isrc tests/gemm.cpp build/release/libmikiri_core.a -o build/gemm
+          libs=build/release/libmikiri_core.a
+          if [ "$RUNNER_OS" = macOS ]; then libs="$libs -framework Accelerate"; fi
+          c++ -std=c++17 -O2 -Isrc tests/gemm.cpp $libs -o build/gemm
           build/gemm
       - name: Compare projection and FP32 evaluation with the base revision
         run: |
