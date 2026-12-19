@@ -198,6 +198,30 @@ PYTHONPATH=bindings/python python -m pytest -q tests
 node --test bindings/web/tests/mikiri_web.test.ts
 ```
 
+### Pull request checks
+
+CI runs the native suite on Linux x86-64, Linux ARM64 and Apple Silicon, and
+builds and tests the TypeScript SDK on Linux. It compares the Release build
+with the PR base on the same runner. Pushes to main use the previous revision.
+
+* Replay constructed three- and four-player hands through both builds. Frames,
+  legal masks, held tiles, ordered actions and decisions must match exactly.
+* Compare FP32 policy and outcome outputs from the same generated package with
+  `atol=1e-6` and `rtol=1e-5`. The test reports the largest absolute difference
+  for each output. The fixtures require no downloaded weights.
+* Check FP32 and BF16 matrix products against double-precision sums, including
+  bias, accumulation and partial tiles. Absolute error divided by one plus the
+  sum of absolute products must be at most `1e-6`.
+
+To reproduce the Release checks, build the base revision in `build/reference`
+and the change in `build/release`, then run from the repository root:
+
+```sh
+c++ -std=c++17 -O2 -Isrc tests/gemm.cpp build/release/libmikiri_core.a -o build/gemm
+build/gemm
+PYTHONPATH=bindings/python python tests/compare.py build/reference/libmikiri_c.* build/release/libmikiri_c.*
+```
+
 ## License
 
 Mikiri is distributed under the [MIT License](LICENSE). Model weights are

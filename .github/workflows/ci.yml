@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: "3"
+      PYTHONPATH: bindings/python
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          path: build/base
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install numpy==2.4.4 pytest==9.0.3
+      - name: Debug library and CLI tests
+        run: python -m pytest -q tests
+      - name: Release build and matrix kernel tests
+        run: |
+          cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/release
+          c++ -std=c++17 -O2 -Isrc tests/gemm.cpp build/release/libmikiri_core.a -o build/gemm
+          build/gemm
+      - name: Compare projection and FP32 evaluation with the base revision
+        run: |
+          cmake -S build/base -B build/reference -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/reference --target mikiri_c
+          python tests/compare.py build/reference/libmikiri_c.* build/release/libmikiri_c.*
+
+  web:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: bindings/web
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22.19.0"
+      - run: npx --yes --package typescript@5.9.3 tsc -p tsconfig.build.json
+      - run: npm test

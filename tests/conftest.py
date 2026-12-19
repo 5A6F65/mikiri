@@ -20,7 +20,8 @@ def build() -> Path:
 
 @pytest.fixture(scope = "session")
 def lib(build: Path) -> MikiriLibrary:
-    return MikiriLibrary(build / "libmikiri_c.so")
+    library, = build.glob("libmikiri_c.*")
+    return MikiriLibrary(library)
 
 
 @pytest.fixture(scope = "session")
