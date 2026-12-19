@@ -10,7 +10,10 @@ To play or review a game, open [Miai Mahjong](https://riichi.miai.moe/) or
 On x86-64, CMake builds with GCC or Clang select the matrix kernel at runtime.
 They use AVX-512 or AVX2 with FMA on supported CPUs and retain the baseline
 kernel for other x86-64 CPUs.
-On AArch64, including Apple Silicon, GCC and Clang builds use a NEON kernel.
+On AArch64, GCC and Clang builds use a NEON kernel, except on Apple Silicon.
+There the kernel calls Accelerate's SGEMM and keeps an F32 copy of each BF16
+matrix while its model is loaded, about 89 MiB per Riichi model. Define
+`MIKIRI_ACCELERATE=0` to build the NEON kernel instead.
 
 The end-to-end training pipeline will be released in a separate repository once it has been cleaned up. 
 An earlier version of the pipeline, used for Dou Dizhu, is available at 
@@ -218,7 +221,7 @@ To reproduce the Release checks, build the base revision in `build/reference`
 and the change in `build/release`, then run from the repository root:
 
 ```sh
-c++ -std=c++17 -O2 -Isrc tests/gemm.cpp build/release/libmikiri_core.a -o build/gemm
+c++ -std=c++17 -O2 -Isrc tests/gemm.cpp build/release/libmikiri_core.a -o build/gemm  # on macOS, add -framework Accelerate
 build/gemm
 PYTHONPATH=bindings/python python tests/compare.py build/reference/libmikiri_c.* build/release/libmikiri_c.*
 ```

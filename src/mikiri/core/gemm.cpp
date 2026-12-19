@@ -12,6 +12,18 @@
 #include <arm_neon.h>
 #endif
 
+#if MIKIRI_ACCELERATE
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
+#include <algorithm>
+#include <utility>
+#include <vector>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
+#endif
+
 namespace mikiri {
 namespace {
 
@@ -466,6 +478,79 @@ void neon_gemm(
     }
 }
 
+#if MIKIRI_ACCELERATE
+// Apple Silicon: Accelerate's SGEMM runs on the matrix coprocessor (AMX/SME), well ahead of the NEON tile
+// for all but a few tiny shapes. It takes F32 only, so a BF16 weight that lies in a loaded model's storage
+// is widened once and kept until that model is freed; any other BF16 matrix is widened per call.
+std::shared_mutex weight_copies_mutex;
+std::vector<std::pair<const uint8_t*, size_t>> model_storages;
+std::unordered_map<const uint16_t*, std::unique_ptr<float[]>> weight_copies;
+
+bool in_model_storage(const void* p, size_t bytes) {
+    const uint8_t* q = static_cast<const uint8_t*>(p);
+    for (const auto& [begin, size] : model_storages) {
+        if (q >= begin && q + bytes <= begin + size) return true;
+    }
+    return false;
+}
+
+const float* widened_weights(const uint16_t* B, size_t count) {
+    {
+        std::shared_lock lock(weight_copies_mutex);
+        auto it = weight_copies.find(B);
+        if (it != weight_copies.end()) return it->second.get();
+        if (!in_model_storage(B, count * sizeof(uint16_t))) {
+            thread_local std::vector<float> scratch;
+            scratch.resize(count);
+            for (size_t i = 0; i < count; ++i) scratch[i] = bf16_to_f32(B[i]);
+            return scratch.data();
+        }
+    }
+    std::unique_lock lock(weight_copies_mutex);
+    std::unique_ptr<float[]>& copy = weight_copies[B];
+    if (!copy) {
+        copy.reset(new float[count]);
+        for (size_t i = 0; i < count; ++i) copy[i] = bf16_to_f32(B[i]);
+    }
+    return copy.get();
+}
+
+void accelerate_gemm(
+    int32_t M, int32_t N, int32_t K,
+    const float* A, const float* B, const float* bias, float* C, bool add_to_c
+) {
+    if (M <= 0 || N <= 0) return;
+    if (K <= 0) {
+        for (int32_t m = 0; m < M; ++m) {
+            for (int32_t n = 0; n < N; ++n) {
+                float& out = C[static_cast<size_t>(m) * N + n];
+                const float offset = bias ? bias[n] : 0.0f;
+                out = add_to_c ? out + offset : offset;
+            }
+        }
+        return;
+    }
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, M, N, K, 1.0f, A, K, B, K, add_to_c ? 1.0f : 0.0f, C, N);
+    if (bias) {
+        for (int32_t m = 0; m < M; ++m) vDSP_vadd(C + static_cast<size_t>(m) * N, 1, bias, 1, C + static_cast<size_t>(m) * N, 1, N);
+    }
+}
+
+void gemm_nt_f32_f32_impl(
+    int32_t M, int32_t N, int32_t K,
+    const float* A, const float* B, const float* bias, float* C, bool add_to_c
+) {
+    accelerate_gemm(M, N, K, A, B, bias, C, add_to_c);
+}
+
+void gemm_nt_f32_bf16_impl(
+    int32_t M, int32_t N, int32_t K,
+    const float* A, const uint16_t* B, const float* bias, float* C, bool add_to_c
+) {
+    const size_t count = static_cast<size_t>(N) * static_cast<size_t>(K);
+    accelerate_gemm(M, N, K, A, count ? widened_weights(B, count) : nullptr, bias, C, add_to_c);
+}
+#else
 void gemm_nt_f32_f32_impl(
     int32_t M, int32_t N, int32_t K,
     const float* A, const float* B, const float* bias, float* C, bool add_to_c
@@ -479,6 +564,7 @@ void gemm_nt_f32_bf16_impl(
 ) {
     neon_gemm<BF16Weights>(M, N, K, A, B, bias, C, add_to_c);
 }
+#endif
 
 #else
 void gemm_nt_f32_f32_impl(
@@ -585,6 +671,24 @@ void gemm_nt_f32_bf16_impl(
 #endif
 
 }  // namespace
+
+#if MIKIRI_ACCELERATE
+void register_weight_storage(const void* begin, size_t size) {
+    std::unique_lock lock(weight_copies_mutex);
+    model_storages.emplace_back(static_cast<const uint8_t*>(begin), size);
+}
+
+void forget_weight_storage(const void* begin, size_t size) {
+    const uint8_t* lo = static_cast<const uint8_t*>(begin);
+    std::unique_lock lock(weight_copies_mutex);
+    for (auto it = weight_copies.begin(); it != weight_copies.end();) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(it->first);
+        it = (p >= lo && p < lo + size) ? weight_copies.erase(it) : std::next(it);
+    }
+    auto it = std::find(model_storages.begin(), model_storages.end(), std::make_pair(lo, size));
+    if (it != model_storages.end()) model_storages.erase(it);
+}
+#endif
 
 #ifndef MIKIRI_GEMM
 #define MIKIRI_GEMM linear_f32
