@@ -500,13 +500,15 @@ struct WeightKeyHash {
 
 struct WeightCopies {
     std::shared_mutex mutex;
-    std::vector<std::pair<const uint8_t*, size_t>> storages;
+    // Model buffers as integer address ranges: a lookup compares addresses from different allocations,
+    // which pointer arithmetic does not define.
+    std::vector<std::pair<uintptr_t, size_t>> storages;
     std::unordered_map<WeightKey, std::unique_ptr<float[]>, WeightKeyHash> copies;
 
     bool in_model_storage(const void* p, size_t bytes) const {
-        const uint8_t* q = static_cast<const uint8_t*>(p);
+        const uintptr_t q = reinterpret_cast<uintptr_t>(p);
         for (const auto& [begin, size] : storages) {
-            if (q >= begin && bytes <= size && q - begin <= static_cast<ptrdiff_t>(size - bytes)) return true;
+            if (q >= begin && bytes <= size && q - begin <= size - bytes) return true;
         }
         return false;
     }
@@ -534,12 +536,12 @@ const float* widened_weights(const uint16_t* B, size_t count) {
         }
     }
     std::unique_lock lock(registry.mutex);
-    std::unique_ptr<float[]>& copy = registry.copies[key];
-    if (!copy) {
-        copy.reset(new float[count]);
-        for (size_t i = 0; i < count; ++i) copy[i] = bf16_to_f32(B[i]);
-    }
-    return copy.get();
+    auto it = registry.copies.find(key);
+    if (it != registry.copies.end()) return it->second.get();
+    // Publish the copy only once it is complete: a failed allocation must leave no entry behind.
+    std::unique_ptr<float[]> copy(new float[count]);
+    for (size_t i = 0; i < count; ++i) copy[i] = bf16_to_f32(B[i]);
+    return registry.copies.emplace(key, std::move(copy)).first->second.get();
 }
 
 void accelerate_gemm(
@@ -703,16 +705,16 @@ void gemm_nt_f32_bf16_impl(
 void register_weight_storage(const void* begin, size_t size) {
     WeightCopies& registry = weight_copies();
     std::unique_lock lock(registry.mutex);
-    registry.storages.emplace_back(static_cast<const uint8_t*>(begin), size);
+    registry.storages.emplace_back(reinterpret_cast<uintptr_t>(begin), size);
 }
 
 void forget_weight_storage(const void* begin, size_t size) {
-    const uint8_t* lo = static_cast<const uint8_t*>(begin);
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(begin);
     WeightCopies& registry = weight_copies();
     std::unique_lock lock(registry.mutex);
     for (auto it = registry.copies.begin(); it != registry.copies.end();) {
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(it->first.data);
-        it = (p >= lo && p - lo < static_cast<ptrdiff_t>(size)) ? registry.copies.erase(it) : std::next(it);
+        const uintptr_t p = reinterpret_cast<uintptr_t>(it->first.data);
+        it = (p >= lo && p - lo < size) ? registry.copies.erase(it) : std::next(it);
     }
     auto it = std::find(registry.storages.begin(), registry.storages.end(), std::make_pair(lo, size));
     if (it != registry.storages.end()) registry.storages.erase(it);
