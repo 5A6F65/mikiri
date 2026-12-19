@@ -227,3 +227,17 @@ PYTHONPATH=bindings/python python tests/compare.py build/reference/libmikiri_c.*
 
 Mikiri is distributed under the [MIT License](LICENSE). Model weights are
 distributed separately under their own terms.
+
+## Citation
+
+If you use Miai in your research, please cite it as follows.
+
+```bibtex
+@misc{fan2026miai,
+  author       = {Fan, Zhiyuan and Chang, Lei and Farina, Gabriele},
+  title        = {{Mahjong AI Miai}},
+  year         = {2026},
+  howpublished = {GitHub repository},
+  note         = {\url{https://github.com/nanomena/mikiri}}
+}
+```
