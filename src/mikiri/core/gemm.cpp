@@ -16,6 +16,8 @@
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
 #include <algorithm>
+#include <cstddef>
+#include <functional>
 #include <utility>
 #include <vector>
 #include <memory>
@@ -482,32 +484,57 @@ void neon_gemm(
 // Apple Silicon: Accelerate's SGEMM runs on the matrix coprocessor (AMX/SME), well ahead of the NEON tile
 // for all but a few tiny shapes. It takes F32 only, so a BF16 weight that lies in a loaded model's storage
 // is widened once and kept until that model is freed; any other BF16 matrix is widened per call.
-std::shared_mutex weight_copies_mutex;
-std::vector<std::pair<const uint8_t*, size_t>> model_storages;
-std::unordered_map<const uint16_t*, std::unique_ptr<float[]>> weight_copies;
+// Copies are keyed by start and length: a model may hold BF16 views that start at the same byte but
+// differ in extent, and each needs its own copy.
+struct WeightKey {
+    const uint16_t* data;
+    size_t count;
+    bool operator==(const WeightKey& other) const { return data == other.data && count == other.count; }
+};
 
-bool in_model_storage(const void* p, size_t bytes) {
-    const uint8_t* q = static_cast<const uint8_t*>(p);
-    for (const auto& [begin, size] : model_storages) {
-        if (q >= begin && q + bytes <= begin + size) return true;
+struct WeightKeyHash {
+    size_t operator()(const WeightKey& key) const {
+        return std::hash<const void*>()(key.data) ^ (std::hash<size_t>()(key.count) * 0x9E3779B97F4A7C15ull);
     }
-    return false;
+};
+
+struct WeightCopies {
+    std::shared_mutex mutex;
+    std::vector<std::pair<const uint8_t*, size_t>> storages;
+    std::unordered_map<WeightKey, std::unique_ptr<float[]>, WeightKeyHash> copies;
+
+    bool in_model_storage(const void* p, size_t bytes) const {
+        const uint8_t* q = static_cast<const uint8_t*>(p);
+        for (const auto& [begin, size] : storages) {
+            if (q >= begin && bytes <= size && q - begin <= static_cast<ptrdiff_t>(size - bytes)) return true;
+        }
+        return false;
+    }
+};
+
+// Never destroyed. A model owned by a static in another translation unit can be freed after this file's
+// statics, and its destructor still releases its storage here.
+WeightCopies& weight_copies() {
+    static WeightCopies* registry = new WeightCopies();
+    return *registry;
 }
 
 const float* widened_weights(const uint16_t* B, size_t count) {
+    WeightCopies& registry = weight_copies();
+    const WeightKey key{B, count};
     {
-        std::shared_lock lock(weight_copies_mutex);
-        auto it = weight_copies.find(B);
-        if (it != weight_copies.end()) return it->second.get();
-        if (!in_model_storage(B, count * sizeof(uint16_t))) {
+        std::shared_lock lock(registry.mutex);
+        auto it = registry.copies.find(key);
+        if (it != registry.copies.end()) return it->second.get();
+        if (!registry.in_model_storage(B, count * sizeof(uint16_t))) {
             thread_local std::vector<float> scratch;
             scratch.resize(count);
             for (size_t i = 0; i < count; ++i) scratch[i] = bf16_to_f32(B[i]);
             return scratch.data();
         }
     }
-    std::unique_lock lock(weight_copies_mutex);
-    std::unique_ptr<float[]>& copy = weight_copies[B];
+    std::unique_lock lock(registry.mutex);
+    std::unique_ptr<float[]>& copy = registry.copies[key];
     if (!copy) {
         copy.reset(new float[count]);
         for (size_t i = 0; i < count; ++i) copy[i] = bf16_to_f32(B[i]);
@@ -674,19 +701,21 @@ void gemm_nt_f32_bf16_impl(
 
 #if MIKIRI_ACCELERATE
 void register_weight_storage(const void* begin, size_t size) {
-    std::unique_lock lock(weight_copies_mutex);
-    model_storages.emplace_back(static_cast<const uint8_t*>(begin), size);
+    WeightCopies& registry = weight_copies();
+    std::unique_lock lock(registry.mutex);
+    registry.storages.emplace_back(static_cast<const uint8_t*>(begin), size);
 }
 
 void forget_weight_storage(const void* begin, size_t size) {
     const uint8_t* lo = static_cast<const uint8_t*>(begin);
-    std::unique_lock lock(weight_copies_mutex);
-    for (auto it = weight_copies.begin(); it != weight_copies.end();) {
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(it->first);
-        it = (p >= lo && p < lo + size) ? weight_copies.erase(it) : std::next(it);
+    WeightCopies& registry = weight_copies();
+    std::unique_lock lock(registry.mutex);
+    for (auto it = registry.copies.begin(); it != registry.copies.end();) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(it->first.data);
+        it = (p >= lo && p - lo < static_cast<ptrdiff_t>(size)) ? registry.copies.erase(it) : std::next(it);
     }
-    auto it = std::find(model_storages.begin(), model_storages.end(), std::make_pair(lo, size));
-    if (it != model_storages.end()) model_storages.erase(it);
+    auto it = std::find(registry.storages.begin(), registry.storages.end(), std::make_pair(lo, size));
+    if (it != registry.storages.end()) registry.storages.erase(it);
 }
 #endif
 
