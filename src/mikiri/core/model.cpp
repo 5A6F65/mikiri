@@ -1,5 +1,4 @@
 #include "mikiri/core/model.hpp"
-#include "mikiri/core/gemm.hpp"
 #include "mikiri/core/json_lite.hpp"
 
 #include <cmath>
@@ -100,12 +99,6 @@ std::vector<float> build_inv_freq(int32_t dim, float base) {
 
 }  // namespace
 
-MikiriModel::~MikiriModel() {
-#if MIKIRI_ACCELERATE
-    forget_weight_storage(storage_.data(), storage_.size());
-#endif
-}
-
 std::shared_ptr<const MikiriModel> MikiriModel::load_file(const std::string& path) {
     std::ifstream file(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
     if (!file) throw std::runtime_error("mikiri: failed to open model file '" + path + "'");
@@ -129,9 +122,6 @@ std::shared_ptr<const MikiriModel> MikiriModel::load_bytes(std::vector<uint8_t>&
     if (buffer.size() < 8) throw std::runtime_error("mikiri: truncated model buffer");
     std::shared_ptr<MikiriModel> model(new MikiriModel());
     model->storage_ = std::move(buffer);
-#if MIKIRI_ACCELERATE
-    register_weight_storage(model->storage_.data(), model->storage_.size());
-#endif
     model->parse_and_validate();
     Sha256 hash;
     hash.update(model->storage_.data(), model->storage_.size());

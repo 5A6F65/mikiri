@@ -11,8 +11,8 @@ On x86-64, CMake builds with GCC or Clang select the matrix kernel at runtime.
 They use AVX-512 or AVX2 with FMA on supported CPUs and retain the baseline
 kernel for other x86-64 CPUs.
 On AArch64, GCC and Clang builds use a NEON kernel, except on Apple Silicon.
-There the kernel calls Accelerate's SGEMM and keeps an F32 copy of each BF16
-matrix while its model is loaded, about 89 MiB per Riichi model. Define
+On Apple Silicon, Accelerate's SGEMM takes FP32 inputs. Each thread widens
+one BF16 matrix at a time into a reusable FP32 buffer. Define
 `MIKIRI_ACCELERATE=0` to build the NEON kernel instead.
 
 The end-to-end training pipeline will be released in a separate repository once it has been cleaned up. 

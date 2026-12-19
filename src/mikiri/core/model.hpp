@@ -133,7 +133,6 @@ struct OutcomeBlockWeights {
 // Immutable, thread-safe weight owner shared across all concurrent runners/sessions.
 class MikiriModel {
 public:
-    ~MikiriModel();
     static std::shared_ptr<const MikiriModel> load_file(const std::string& path);
     static std::shared_ptr<const MikiriModel> load_bytes(std::vector<uint8_t>&& buffer);
     static std::shared_ptr<const MikiriModel> load_bytes(const uint8_t* data, size_t size);

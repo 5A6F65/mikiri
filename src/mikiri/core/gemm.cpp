@@ -12,19 +12,14 @@
 #include <arm_neon.h>
 #endif
 
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(MIKIRI_ACCELERATE)
+#define MIKIRI_ACCELERATE 1
+#endif
+
 #if MIKIRI_ACCELERATE
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
-#include <algorithm>
-#include <cstddef>
-#include <functional>
-#include <utility>
 #include <vector>
-#include <memory>
-#include <new>
-#include <mutex>
-#include <shared_mutex>
-#include <unordered_map>
 #endif
 
 namespace mikiri {
@@ -482,69 +477,12 @@ void neon_gemm(
 }
 
 #if MIKIRI_ACCELERATE
-// Apple Silicon: Accelerate's SGEMM runs on the matrix coprocessor (AMX/SME), well ahead of the NEON tile
-// for all but a few tiny shapes. It takes F32 only, so a BF16 weight that lies in a loaded model's storage
-// is widened once and kept until that model is freed; any other BF16 matrix is widened per call.
-// Copies are keyed by start and length: a model may hold BF16 views that start at the same byte but
-// differ in extent, and each needs its own copy.
-struct WeightKey {
-    const uint16_t* data;
-    size_t count;
-    bool operator==(const WeightKey& other) const { return data == other.data && count == other.count; }
-};
-
-struct WeightKeyHash {
-    size_t operator()(const WeightKey& key) const {
-        return std::hash<const void*>()(key.data) ^ (std::hash<size_t>()(key.count) * 0x9E3779B97F4A7C15ull);
-    }
-};
-
-struct WeightCopies {
-    std::shared_mutex mutex;
-    // Model buffers as integer address ranges: a lookup compares addresses from different allocations,
-    // which pointer arithmetic does not define.
-    std::vector<std::pair<uintptr_t, size_t>> storages;
-    std::unordered_map<WeightKey, std::unique_ptr<float[]>, WeightKeyHash> copies;
-
-    bool in_model_storage(const void* p, size_t bytes) const {
-        const uintptr_t q = reinterpret_cast<uintptr_t>(p);
-        for (const auto& [begin, size] : storages) {
-            if (q >= begin && bytes <= size && q - begin <= size - bytes) return true;
-        }
-        return false;
-    }
-};
-
-// Built in static storage and never destroyed. A model owned by a static in another translation unit can be
-// freed after this file's statics, and its destructor still releases its storage here. Construction allocates
-// nothing, so a model destructor that runs while memory is exhausted cannot fail here.
-WeightCopies& weight_copies() {
-    alignas(WeightCopies) static unsigned char storage[sizeof(WeightCopies)];
-    static WeightCopies* registry = new (storage) WeightCopies();
-    return *registry;
-}
-
 const float* widened_weights(const uint16_t* B, size_t count) {
-    WeightCopies& registry = weight_copies();
-    const WeightKey key{B, count};
-    {
-        std::shared_lock lock(registry.mutex);
-        auto it = registry.copies.find(key);
-        if (it != registry.copies.end()) return it->second.get();
-        if (!registry.in_model_storage(B, count * sizeof(uint16_t))) {
-            thread_local std::vector<float> scratch;
-            scratch.resize(count);
-            for (size_t i = 0; i < count; ++i) scratch[i] = bf16_to_f32(B[i]);
-            return scratch.data();
-        }
-    }
-    std::unique_lock lock(registry.mutex);
-    auto it = registry.copies.find(key);
-    if (it != registry.copies.end()) return it->second.get();
-    // Publish the copy only once it is complete: a failed allocation must leave no entry behind.
-    std::unique_ptr<float[]> copy(new float[count]);
-    for (size_t i = 0; i < count; ++i) copy[i] = bf16_to_f32(B[i]);
-    return registry.copies.emplace(key, std::move(copy)).first->second.get();
+    // SGEMM needs FP32. Reuse the buffer across calls, but always read the current weights.
+    thread_local std::vector<float> scratch;
+    if (scratch.size() < count) scratch.resize(count);
+    for (size_t i = 0; i < count; ++i) scratch[i] = bf16_to_f32(B[i]);
+    return scratch.data();
 }
 
 void accelerate_gemm(
@@ -579,7 +517,7 @@ void gemm_nt_f32_bf16_impl(
     int32_t M, int32_t N, int32_t K,
     const float* A, const uint16_t* B, const float* bias, float* C, bool add_to_c
 ) {
-    const size_t count = static_cast<size_t>(N) * static_cast<size_t>(K);
+    const size_t count = M > 0 && N > 0 && K > 0 ? static_cast<size_t>(N) * K : 0;
     accelerate_gemm(M, N, K, A, count ? widened_weights(B, count) : nullptr, bias, C, add_to_c);
 }
 #else
@@ -703,26 +641,6 @@ void gemm_nt_f32_bf16_impl(
 #endif
 
 }  // namespace
-
-#if MIKIRI_ACCELERATE
-void register_weight_storage(const void* begin, size_t size) {
-    WeightCopies& registry = weight_copies();
-    std::unique_lock lock(registry.mutex);
-    registry.storages.emplace_back(reinterpret_cast<uintptr_t>(begin), size);
-}
-
-void forget_weight_storage(const void* begin, size_t size) {
-    const uintptr_t lo = reinterpret_cast<uintptr_t>(begin);
-    WeightCopies& registry = weight_copies();
-    std::unique_lock lock(registry.mutex);
-    for (auto it = registry.copies.begin(); it != registry.copies.end();) {
-        const uintptr_t p = reinterpret_cast<uintptr_t>(it->first.data);
-        it = (p >= lo && p - lo < size) ? registry.copies.erase(it) : std::next(it);
-    }
-    auto it = std::find(registry.storages.begin(), registry.storages.end(), std::make_pair(lo, size));
-    if (it != registry.storages.end()) registry.storages.erase(it);
-}
-#endif
 
 #ifndef MIKIRI_GEMM
 #define MIKIRI_GEMM linear_f32

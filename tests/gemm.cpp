@@ -26,6 +26,8 @@ int main() {
         for (bool bf16 : {false, true})
         for (bool biased : {false, true})
         for (bool add : {false, true}) {
+            // Reuse the same address with different contents on consecutive BF16 calls.
+            if (bf16) packed[0] = f32_to_bf16_rne(-bf16_to_f32(packed[0]));
             const auto* data = bf16 ? reinterpret_cast<const uint8_t*>(packed.data())
                                     : reinterpret_cast<const uint8_t*>(b.data());
             TensorView weights{bf16 ? DType::BF16 : DType::F32, {n, k}, data,

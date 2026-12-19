@@ -4,12 +4,7 @@
 #include "mikiri/core/model.hpp"
 
 #include <cstdint>
-#include <cstddef>
 #include <cstring>
-
-#if defined(__APPLE__) && defined(__aarch64__) && !defined(MIKIRI_ACCELERATE)
-#define MIKIRI_ACCELERATE 1
-#endif
 
 namespace mikiri {
 
@@ -42,12 +37,5 @@ void linear_f32(
     float* C,
     bool add_to_c = false
 );
-
-#if MIKIRI_ACCELERATE
-// A model's weight buffer: linear_f32 keeps F32 copies of the BF16 matrices inside it from registration
-// until forget_weight_storage, which the model calls before it frees the buffer.
-void register_weight_storage(const void* begin, size_t size);
-void forget_weight_storage(const void* begin, size_t size);
-#endif
 
 }  // namespace mikiri
