@@ -46,6 +46,33 @@ def test_resume_and_probe_across_workers(lib, tmp_path, players, dtype, boundary
     compare_decisions(live.feed(suffix, with_outcome = True), result)
 
 
+@pytest.mark.parametrize("players", [3, 4])
+def test_cache_matches_surrogate_pair_and_utf8(lib, players):
+    model = lib.load_bytes(package(manifest(players, matrix_dtype = "fp32", outcome = True)))
+    game = {"type": "start_game", "names": ["🀄", "B", "C", "D"][:players]}
+    prefix = [game, opening(players), draw(0, "9p"), discard(0, "9p")]
+    for seat in range(1, players):
+        prefix.extend([draw(seat, "?"), discard(seat, "7s")])
+    live = session(model)
+    live.feed(json.dumps(prefix, ensure_ascii = True))
+    cache = live.export_cache()
+
+    other = session(model)
+    for event in prefix:
+        other.apply_event_only(json.dumps(event, ensure_ascii = False))
+    assert other.import_cache(cache)
+    event = draw(0, "5pr")
+    result = other.feed(event, with_outcome = True)
+    assert result["acted"]
+    compare_decisions(live.feed(event, with_outcome = True), result)
+
+
+@pytest.mark.parametrize("escape", [r"\ud83c", r"\ud83c\u0041", r"\udc04"])
+def test_reject_unpaired_surrogate(four_player, escape):
+    with pytest.raises(RuntimeError, match = "surrogate"):
+        session(four_player).feed('{"type":"start_game","names":["' + escape + '","B","C","D"]}')
+
+
 def test_same_manifest_different_weights_refused(lib):
     raw = package(manifest(4, matrix_dtype = "fp32", outcome = False))
     changed = bytearray(raw)

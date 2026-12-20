@@ -149,6 +149,31 @@ private:
         throw std::runtime_error("json: invalid bool");
     }
 
+    uint32_t parse_utf16_unit() {
+        if (s_.size() - pos_ < 4) throw std::runtime_error("json: invalid \\u escape");
+        uint32_t unit = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char h = s_[pos_++];
+            unit <<= 4;
+            if (h >= '0' && h <= '9') unit |= static_cast<uint32_t>(h - '0');
+            else if (h >= 'a' && h <= 'f') unit |= static_cast<uint32_t>(10 + h - 'a');
+            else if (h >= 'A' && h <= 'F') unit |= static_cast<uint32_t>(10 + h - 'A');
+            else throw std::runtime_error("json: bad hex in \\u escape");
+        }
+        return unit;
+    }
+
+    uint32_t parse_unicode_escape() {
+        const uint32_t first = parse_utf16_unit();
+        if (first < 0xD800 || first > 0xDFFF) return first;
+        if (first >= 0xDC00) throw std::runtime_error("json: unexpected low surrogate");
+        if (s_.substr(pos_, 2) != "\\u") throw std::runtime_error("json: missing low surrogate");
+        pos_ += 2;
+        const uint32_t low = parse_utf16_unit();
+        if (low < 0xDC00 || low > 0xDFFF) throw std::runtime_error("json: invalid low surrogate");
+        return 0x10000 + ((first - 0xD800) << 10) + (low - 0xDC00);
+    }
+
     std::string parse_string() {
         if (peek() != '"') throw std::runtime_error("json: expected '\"'");
         ++pos_;
@@ -173,23 +198,19 @@ private:
                 case 'r': out.push_back('\r'); break;
                 case 't': out.push_back('\t'); break;
                 case 'u': {
-                    if (pos_ + 4 > s_.size()) throw std::runtime_error("json: invalid \\u escape");
-                    uint32_t cp = 0;
-                    for (int i = 0; i < 4; ++i) {
-                        char h = s_[pos_++];
-                        cp <<= 4;
-                        if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
-                        else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(10 + h - 'a');
-                        else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(10 + h - 'A');
-                        else throw std::runtime_error("json: bad hex in \\u escape");
-                    }
+                    const uint32_t cp = parse_unicode_escape();
                     if (cp < 0x80) {
                         out.push_back(static_cast<char>(cp));
                     } else if (cp < 0x800) {
                         out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
                         out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                    } else {
+                    } else if (cp < 0x10000) {
                         out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    } else {
+                        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
                         out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
                         out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
                     }
