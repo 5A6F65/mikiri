@@ -1,5 +1,6 @@
 #include "mikiri/core/gemm.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 
 #if defined(__AVX512F__)
@@ -259,11 +260,75 @@ void gemm_nt_f32_f32_impl(
     }
 }
 
+// Reuse each activation across four columns and each weight across three rows.
+inline void bf16_tile_3x4(
+    int32_t N, int32_t K, const float* A, const float* B, const float* bias, float* C, bool add_to_c
+) {
+    __m256 sums[3][4] = {};
+    for (int32_t k = 0; k < K; k += 8) {
+        __m256 x[3];
+        for (int i = 0; i < 3; ++i) x[i] = _mm256_loadu_ps(A + i * K + k);
+        for (int j = 0; j < 4; ++j) {
+            const __m256 w = _mm256_load_ps(B + j * K + k);
+            for (int i = 0; i < 3; ++i) sums[i][j] = _mm256_fmadd_ps(x[i], w, sums[i][j]);
+        }
+    }
+    // Reduce four dots together in the same order as hsum_f32x8.
+    const __m128 offset = bias ? _mm_loadu_ps(bias) : _mm_setzero_ps();
+    for (int i = 0; i < 3; ++i) {
+        __m128 parts[4];
+        for (int j = 0; j < 4; ++j) {
+            const __m256 x = sums[i][j];
+            parts[j] = _mm_add_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1));
+        }
+        const __m128 lo = _mm_hadd_ps(parts[0], parts[1]);
+        const __m128 hi = _mm_hadd_ps(parts[2], parts[3]);
+        const __m128 dots = _mm_add_ps(_mm_hadd_ps(lo, hi), offset);
+        float* out = C + static_cast<size_t>(i) * N;
+        _mm_storeu_ps(out, add_to_c ? _mm_add_ps(_mm_loadu_ps(out), dots) : dots);
+    }
+}
+
+// Limit the scratch buffer to 32 KiB and widen each panel once per block of rows.
+constexpr int panel_size = 8192;
+
+void bf16_blocks(
+    int32_t M, int32_t N, int32_t K,
+    const float* A, const uint16_t* B, const float* bias, float* C, bool add_to_c
+) {
+    alignas(32) float weights[panel_size];
+    const int columns = std::min(16, panel_size / K / 4 * 4);
+    for (int32_t mb = 0; mb < M;) {
+        const int end = mb + std::min(120, M - mb);
+        for (int32_t nb = 0; nb < N;) {
+            const int count = std::min(columns, N - nb);
+            const uint16_t* b = B + static_cast<size_t>(nb) * K;
+            for (int i = 0; i < count * K; i += 8) {
+                const __m128i bits = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i));
+                _mm256_store_ps(weights + i, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16)));
+            }
+            for (int32_t m = mb; m < end; m += 3) {
+                for (int j = 0; j < count; j += 4) {
+                    bf16_tile_3x4(N, K, A + static_cast<size_t>(m) * K, weights + j * K,
+                                  bias ? bias + nb + j : nullptr, C + static_cast<size_t>(m) * N + nb + j, add_to_c);
+                }
+            }
+            nb += count;
+        }
+        mb = end;
+    }
+}
+
 void gemm_nt_f32_bf16_impl(
     int32_t M, int32_t N, int32_t K,
     const float* A, const uint16_t* B, const float* bias, float* C, bool add_to_c
 ) {
     int32_t m = 0;
+    // Use a multiple of both tile heights to preserve the tail's residual and bias order.
+    if (M >= 12 && N >= 4 && N % 4 == 0 && K > 0 && K <= panel_size / 4 && K % 8 == 0) {
+        m = M - M % 12;
+        bf16_blocks(m, N, K, A, B, bias, C, add_to_c);
+    }
     for (; m + 4 <= M; m += 4) {
         const float* a0 = A + static_cast<size_t>(m + 0) * K;
         const float* a1 = A + static_cast<size_t>(m + 1) * K;
