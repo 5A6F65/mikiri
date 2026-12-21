@@ -140,6 +140,30 @@ def test_single_tile_distances_match_recomputation(lib: MikiriLibrary, is_3p: bo
         np.testing.assert_array_equal(rows[t], expected, err_msg = f"tile {t}")
 
 
+def test_ittsu_pair_choices_after_chi(lib: MikiriLibrary) -> None:
+    # Open 123p and EEE, concealed 456789p. Only the pair remains.
+    chi = 78 | (9 << 7) | (3 << 13)
+    pon = 75 | (27 << 7) | (1 << 13)
+    for tail, expected in [([31, 32], [10, 10]), ([31, 31], [10, -1])]:
+        rows, _, _ = private_distances(lib, [12, 13, 14, 15, 16, 17] + tail, chi, pon)
+        np.testing.assert_array_equal(rows[[31, 32], 9], expected)
+
+
+def test_sanshoku_doujun_tied_completions(lib: MikiriLibrary) -> None:
+    # 123m 123p 123s EE. The last meld can be a sequence or a pung.
+    forced = [0, 1, 2, 9, 10, 11, 18, 19, 20, 27, 27]
+    for tail, draws in [([21, 22], [20, 23]), ([21, 21], [21, 27])]:
+        rows, _, _ = private_distances(lib, forced + tail)
+        np.testing.assert_array_equal(np.flatnonzero(rows[:, 10] == 0), draws)
+
+
+def test_sanshoku_doukou_with_open_kan(lib: MikiriLibrary) -> None:
+    # Open kan of 4m and 444p 44s EEE PPP. Discarding E or P keeps the wait on 4s.
+    kan = 77 | (3 << 7) | (1 << 13)
+    rows, seat, _ = private_distances(lib, [12] * 3 + [21] * 2 + [27] * 3 + [31] * 3, kan)
+    assert (seat[11], rows[27, 11], rows[31, 11]) == (10, 10, 10)
+
+
 def test_kuikae_after_chi(four_player: MikiriModelHandle) -> None:
     # Kuikae after chi of 123m on 1m (with extra 1m & 4m in hand): both 1m and 4m discards forbidden.
     sess_k = four_player.new_mjai_session(seat = 1, **FOUR_PLAYER_INPUTS)

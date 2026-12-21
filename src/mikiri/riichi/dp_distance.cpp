@@ -146,73 +146,15 @@ int pung_pair_cost_masked(const int hand[34], const int cap[34], const bool mask
     return std::min(3 * num_sets + 2 - pung_sav - best_pair, INF);
 }
 
-// Exact [3] costs (pair, 1 set, 1 set + pair) for a 9-rank suit under arbitrary capacity.
-std::array<int, 3> capped_suit_01_triple(const int h[9], const int c[9]) {
-    int n3 = 0, n2 = 0, n2_only = 0, c1 = 0, c2 = 0, c3 = 0;
-    int best_pair0 = -1, best_cap2 = -1;
-    for (int r = 0; r < 9; ++r) {
-        if (c[r] >= 2) {
-            ++n2;
-            best_pair0 = std::max(best_pair0, std::min(h[r], 2));
-        }
-        if (c[r] >= 3) {
-            ++n3;
-            c1 += (h[r] >= 1);
-            c2 += (h[r] >= 2);
-            c3 += (h[r] >= 3);
-        } else if (c[r] == 2) {
-            ++n2_only;
-            best_cap2 = std::max(best_cap2, std::min(h[r], 2));
-        }
-    }
-    const int pair_cost = (n2 > 0) ? (2 - best_pair0) : INF;
-
-    const int pung_sav1 = std::min(c1, 1) + std::min(c2, 1) + std::min(c3, 1);
-    const int pung_s1p0 = (n3 >= 1) ? (3 - pung_sav1) : INF;
-    const int pair3_1 = (n3 > 1) ? ((c1 > 1 ? 1 : 0) + (c2 > 1 ? 1 : 0)) : -1;
-    const int pair2_1 = (n2_only > 0) ? best_cap2 : -1;
-    const int best_pair1 = std::max(pair3_1, pair2_1);
-    const int pung_s1p1 = (n3 >= 1 && best_pair1 >= 0) ? (5 - pung_sav1 - best_pair1) : INF;
-
-    int run_s1p0 = INF;
-    int run_s1p1 = INF;
-    for (int start = 0; start < 7; ++start) {
-        if (c[start] < 1 || c[start + 1] < 1 || c[start + 2] < 1) continue;
-        const int miss = (h[start] == 0 ? 1 : 0) + (h[start + 1] == 0 ? 1 : 0) + (h[start + 2] == 0 ? 1 : 0);
-        run_s1p0 = std::min(run_s1p0, miss);
-        int rem_pair = -1;
-        for (int r = 0; r < 9; ++r) {
-            const int in_run = (r >= start && r < start + 3) ? 1 : 0;
-            const int rc = c[r] - in_run;
-            if (rc >= 2) {
-                const int rh = std::max(h[r] - in_run, 0);
-                rem_pair = std::max(rem_pair, std::min(rh, 2));
-            }
-        }
-        if (rem_pair >= 0) {
-            run_s1p1 = std::min(run_s1p1, miss + 2 - rem_pair);
-        }
-    }
-    return {
-        std::min(pair_cost, INF),
-        std::min(std::min(pung_s1p0, run_s1p0), INF),
-        std::min(std::min(pung_s1p1, run_s1p1), INF),
-    };
-}
-
-std::array<int, 3> pung_pair_01_triple(const int* h, const int* c, int len) {
-    const Rows tbl = pung_dp(h, c, len);
-    return {tbl.cost[0][1], tbl.cost[1][0], tbl.cost[1][1]};
-}
-
 // A draw can save at most one tile and a discard can cost at most one.
 // A more expensive decomposition can at best tie after a single edit.
 // Keep draws that save a tile and discards that preserve the cost on any cheapest path.
-struct SuitCost {
+template <typename Mask>
+struct EditCost {
     uint8_t cost = INF;
-    uint16_t favorable = 0;
+    Mask favorable = 0;
 
-    void relax(int candidate, uint16_t ranks) {
+    void relax(int candidate, Mask ranks) {
         if (candidate < cost) {
             cost = static_cast<uint8_t>(candidate);
             favorable = ranks;
@@ -226,6 +168,48 @@ struct SuitCost {
         const bool good = (favorable >> tile) & 1;
         if (delta > 0) return good ? cost - 1 : cost;
         return good ? cost : cost + 1;
+    }
+};
+
+using SuitCost = EditCost<uint16_t>;
+
+// Once a route and any free meld are fixed, all that remains is a pair.
+// Group the eligible pair ranks by their additional cost (0, 1 or 2).
+struct PairTail {
+    int missing = 0;
+    uint64_t favorable = 0;
+    uint64_t surplus = 0;
+    uint64_t pairs[3]{};
+
+    // Count only the additional missing copies.
+    // For a free meld, `hand` and `cap` already exclude the forced groups.
+    void reserve(int t, int hand, int cap, int count, bool discard) {
+        const uint64_t bit = uint64_t(1) << t;
+        const int spare = hand - count;
+        missing += std::max(-spare, 0);
+        if (discard ? spare > 0 : spare < 0) favorable |= bit;
+        else favorable &= ~bit;
+        if (spare > 2) surplus |= bit;
+        else surplus &= ~bit;
+        for (auto& mask : pairs) mask &= ~bit;
+        if (cap - count >= 2) pairs[std::clamp(2 - spare, 0, 2)] |= bit;
+    }
+
+    void finish(EditCost<uint64_t>& best, bool discard) const {
+        for (int cost = 0; cost <= 2; ++cost) {
+            const uint64_t choices = pairs[cost];
+            if (!choices) continue;
+            uint64_t edits = favorable;
+            if (discard) {
+                // A unique best pair can spare only copies beyond the first two.
+                // If several pairs tie, one avoids the discarded rank.
+                if ((choices & (choices - 1)) == 0) edits &= (~choices | surplus);
+            } else if (cost > 0) {
+                edits |= choices;
+            }
+            best.relax(missing + cost, edits);
+            return;
+        }
     }
 };
 
@@ -700,64 +684,68 @@ PrivateDistanceResult compute_private_distances(
     const int free_y = yakuhai_held ? num_sets : std::max(num_sets - 1, 0);
 
     // Precompute the 19 capacity-exact forced routes (0..6 sanshoku_doujun, 7..15 sanshoku_doukou, 16..18 ittsu).
-    struct Route {
-        std::array<int, 34> need{};
-        std::array<int, 34> rem_hand{};
-        std::array<int, 34> rem_cap{};
-        std::array<std::array<int, 3>, 4> base_triple{};
-        std::array<std::array<int, 3>, 4> other{};
-        int missing = 0;
-        int free_sets = 0;
-        bool valid = true;
-    };
-    std::array<Route, 19> routes{};
+    std::array<EditCost<uint64_t>, 3> routes{};
+    // All routes start with the same pair choices.
+    // Each route updates only the tiles in its three disjoint groups.
+    PairTail initial;
+    for (int t = 0; t < 34; ++t) initial.reserve(t, hand34[t], capacity[t], 0, discard);
     for (int r = 0; r < 19; ++r) {
-        Route& rt = routes[r];
-        int done = 0;
+        const bool triple = r >= 7 && r < 16;
+        const auto& declared = triple ? pung_target : low;
+        int pending[3], n_pending = 0;
         for (int block = 0; block < 3; ++block) {
-            const bool triple = (r >= 7 && r < 16);
             const int start = (r < 7) ? (9 * block + r)
                             : triple ? (9 * block + r - 7)
                                      : (9 * (r - 16) + 3 * block);
-            bool matched = false;
-            for (int v : (triple ? pung_target : low)) matched |= (v == start);
-            done += matched ? 1 : 0;
-            if (!matched) {
-                if (triple) {
-                    rt.need[start] += 3;
-                } else {
-                    for (int off = 0; off < 3; ++off) ++rt.need[start + off];
-                }
+            if (std::find(declared.begin(), declared.end(), start) == declared.end()) {
+                pending[n_pending++] = start;
             }
         }
-        rt.free_sets = num_sets - (3 - done);
-        if (rt.free_sets < 0 || rt.free_sets > 1) {
-            rt.valid = false;
+        const int free_sets = num_sets - n_pending;
+        if (free_sets < 0 || free_sets > 1) continue;
+
+        PairTail base = initial;
+        int rem_hand[34], rem_cap[34];
+        std::memcpy(rem_hand, hand34, sizeof(rem_hand));
+        std::memcpy(rem_cap, capacity.data(), sizeof(rem_cap));
+        bool valid = true;
+        const int count = triple ? 3 : 1;
+        const int len = triple ? 1 : 3;
+        for (int i = 0; i < n_pending && valid; ++i) {
+            for (int t = pending[i]; t < pending[i] + len; ++t) {
+                if (count > capacity[t]) {
+                    valid = false;
+                    break;
+                }
+                base.reserve(t, hand34[t], capacity[t], count, discard);
+                rem_hand[t] = std::max(hand34[t] - count, 0);
+                rem_cap[t] -= count;
+            }
+        }
+        if (!valid) continue;
+        const int family = (r < 7) ? 10 : (r < 16) ? 11 : 9;
+        auto& best = routes[family - 9];
+        if (free_sets == 0) {
+            base.finish(best, discard);
             continue;
         }
+        // Reserving a meld cannot reduce the minimum pair cost.
+        // Keep ties since their favorable tiles can differ.
+        const int pair_floor = base.pairs[0] ? 0 : base.pairs[1] ? 1 : 2;
+        const int lower_bound = base.missing + pair_floor;
+        if (lower_bound > best.cost) continue;
         for (int t = 0; t < 34; ++t) {
-            if (rt.need[t] > capacity[t]) {
-                rt.valid = false;
-                break;
+            if (rem_cap[t] >= 3 && lower_bound + std::max(3 - rem_hand[t], 0) <= best.cost) {
+                PairTail pung = base;
+                pung.reserve(t, rem_hand[t], rem_cap[t], 3, discard);
+                pung.finish(best, discard);
             }
-            rt.missing += std::max(rt.need[t] - hand34[t], 0);
-            rt.rem_hand[t] = std::max(hand34[t] - rt.need[t], 0);
-            rt.rem_cap[t] = capacity[t] - rt.need[t];
-        }
-        if (!rt.valid) continue;
-        for (int s = 0; s < 3; ++s) {
-            rt.base_triple[s] = capped_suit_01_triple(rt.rem_hand.data() + 9 * s, rt.rem_cap.data() + 9 * s);
-        }
-        rt.base_triple[3] = pung_pair_01_triple(rt.rem_hand.data() + 27, rt.rem_cap.data() + 27, 7);
-        for (int g = 0; g < 4; ++g) {
-            auto& oth = rt.other[g];
-            oth = {INF, INF, INF};
-            for (int s = 0; s < 4; ++s) {
-                if (s == g) continue;
-                for (int j = 0; j < 3; ++j) oth[j] = std::min(oth[j], rt.base_triple[s][j]);
-                for (int p = 0; p < 4; ++p) {
-                    if (p != g && p != s) oth[2] = std::min(oth[2], rt.base_triple[s][0] + rt.base_triple[p][1]);
-                }
+            if (t < 27 && t % 9 < 7 && rem_cap[t] && rem_cap[t + 1] && rem_cap[t + 2]) {
+                const int miss = (rem_hand[t] == 0) + (rem_hand[t + 1] == 0) + (rem_hand[t + 2] == 0);
+                if (lower_bound + miss > best.cost) continue;
+                PairTail run = base;
+                for (int u = t; u < t + 3; ++u) run.reserve(u, rem_hand[u], rem_cap[u], 1, discard);
+                run.finish(best, discard);
             }
         }
     }
@@ -888,34 +876,7 @@ PrivateDistanceResult compute_private_distances(
         }
 
         // 9. Ittsu, 10. Sanshoku doujun, 11. Sanshoku doukou
-        for (int r = 0; r < 19; ++r) {
-            const Route& rt = routes[r];
-            if (!rt.valid) continue;
-            int missing = rt.missing;
-            std::array<int, 3> loc = rt.base_triple[g];
-            if (delta != 0) {
-                const int need = rt.need[tile];
-                missing += std::max(need - h[tile], 0) - std::max(need - hand34[tile], 0);
-                if (g < 3) {
-                    int rh[9];
-                    for (int rk = 0; rk < 9; ++rk) rh[rk] = rt.rem_hand[9 * g + rk];
-                    rh[tile - 9 * g] = std::max(h[tile] - need, 0);
-                    loc = capped_suit_01_triple(rh, rt.rem_cap.data() + 9 * g);
-                } else {
-                    int rh[7];
-                    for (int rk = 0; rk < 7; ++rk) rh[rk] = rt.rem_hand[27 + rk];
-                    rh[tile - 27] = std::max(h[tile] - need, 0);
-                    loc = pung_pair_01_triple(rh, rt.rem_cap.data() + 27, 7);
-                }
-            }
-            const auto& oth = rt.other[g];
-            const int tail = (rt.free_sets == 0)
-                ? std::min(loc[0], oth[0])
-                : std::min({loc[2], oth[2], loc[0] + oth[1], loc[1] + oth[0]});
-            const int cost = std::min(missing + tail, INF);
-            const int fam = (r < 7) ? 10 : (r < 16) ? 11 : 9;
-            out[fam] = std::min(out[fam], cost);
-        }
+        for (int i = 0; i < 3; ++i) out[9 + i] = routes[i].edited(tile, delta);
 
         // 12. Peikou
         if (peikou) {
