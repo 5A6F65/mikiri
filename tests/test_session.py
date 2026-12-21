@@ -185,6 +185,42 @@ def test_waits_with_incomplete_suits(lib: MikiriLibrary) -> None:
         assert current[34] == discards[32] == expected
 
 
+def test_yakuman_single_tile_edits(lib: MikiriLibrary) -> None:
+    # Chuuren poutou, ryuuiisou, tsuuiisou (7 honor pairs) and kokushi musou.
+    for tiles, draw in [
+        ([9] * 3 + list(range(10, 17)) + [17] * 3, 13),
+        ([19, 20, 21, 19, 20] + [23] * 3 + [25] * 3 + [32] * 2, 21),
+        (list(range(27, 33)) * 2 + [33], 33),
+        ([0, 8, 9, 17, 18, 26, *range(27, 34)], 30),
+    ]:
+        rows, seat, _ = private_distances(lib, tiles)
+        assert (seat[15], rows[draw, 15], rows[22, 15]) == (1, 0, 1)
+        rows, seat, _ = private_distances(lib, tiles + [draw])
+        assert (seat[15], rows[draw, 15]) == (9, 10)
+
+
+def test_open_yakuman_pair(lib: MikiriLibrary) -> None:
+    # Complete the pair for chinroutou or tsuuiisou after three pons.
+    for called, pung, pair in [((0, 8, 9), 17, 18), ((27, 28, 33), 30, 32)]:
+        pons = [75 | (t << 7) | (1 << 13) for t in called]
+        rows, seat, _ = private_distances(lib, [pung] * 3 + [pair], *pons)
+        assert (seat[15], rows[pair, 15]) == (1, 0)
+
+
+def test_suukantsu_fourth_copy(lib: MikiriLibrary) -> None:
+    # With three open kans and 444p 6p, drawing 4p leaves only the pair incomplete.
+    kans = [77 | (t << 7) | (1 << 13) for t in (10, 22, 24)]
+    tiles = [12, 12, 12, 14]
+    rows, seat, _ = private_distances(lib, tiles, *kans)
+    assert (seat[15], rows[12, 15]) == (2, 1)
+
+    # The fourth 4p can form a closed kan or upgrade an existing pon.
+    pon = 75 | (12 << 7) | (1 << 13)
+    for hand, melds in [(tiles + [12], kans), ([12, 14], [*kans, pon])]:
+        rows, seat, _ = private_distances(lib, hand, *melds)
+        assert (seat[15], rows[12, 15]) == (10, 11)
+
+
 def test_kuikae_after_chi(four_player: MikiriModelHandle) -> None:
     # Kuikae after chi of 123m on 1m (with extra 1m & 4m in hand): both 1m and 4m discards forbidden.
     sess_k = four_player.new_mjai_session(seat = 1, **FOUR_PLAYER_INPUTS)

@@ -305,16 +305,14 @@ Rows capped_outside_suit_dp(const int hand[9], const int cap[9]) {
 
 int gates_cost_suit(const int hand[9]) {
     constexpr int base[9] = {3, 1, 1, 1, 1, 1, 1, 1, 3};
-    int best = INF;
-    for (int extra = 0; extra < 9; ++extra) {
-        int cost = 0;
-        for (int r = 0; r < 9; ++r) {
-            const int need = base[r] + (r == extra ? 1 : 0);
-            cost += std::max(need - hand[r], 0);
-        }
-        best = std::min(best, cost);
+    // The extra copy can use any rank with a surplus over the core.
+    int missing = 0;
+    bool extra = false;
+    for (int r = 0; r < 9; ++r) {
+        missing += std::max(base[r] - hand[r], 0);
+        extra |= hand[r] > base[r];
     }
-    return best;
+    return missing + !extra;
 }
 
 bool is_complete_sets(int c[9]) {
@@ -746,7 +744,31 @@ PrivateDistanceResult compute_private_distances(
             if (!is_green(t)) green_melds_ok = false;
         }
     }
-    constexpr int GREEN_TILES[6] = {19, 20, 21, 23, 25, 32};
+    auto green_cost = [&](const int h[34]) {
+        constexpr int GREEN_TILES[6] = {19, 20, 21, 23, 25, 32};
+        int best = INF;
+        int gh[6], gc[6];
+        for (int i = 0; i < 6; ++i) {
+            gh[i] = h[GREEN_TILES[i]];
+            gc[i] = capacity[GREEN_TILES[i]];
+        }
+        for (int r = 0; r <= num_sets; ++r) {
+            if (r > gc[0] || r > gc[1] || r > gc[2]) break;
+            const int miss = std::max(r - gh[0], 0) + std::max(r - gh[1], 0) + std::max(r - gh[2], 0);
+            int rgh[6], rgc[6];
+            for (int i = 0; i < 6; ++i) {
+                const int use = (i < 3) ? r : 0;
+                rgh[i] = std::max(gh[i] - use, 0);
+                rgc[i] = gc[i] - use;
+            }
+            const int rem = PungCounts(rgh, rgc, 6).with_pair(num_sets - r);
+            best = std::min(best, miss + rem);
+        }
+        return best;
+    };
+    const int base_green = green_melds_ok ? green_cost(hand34) : INF;
+    const int base_terminal = term_melds_ok
+        ? PungCounts(hand34, capacity.data(), 34, mask_term).with_pair(num_sets) : INF;
 
     auto pair_cost_over = [&](const int h[34], const bool mask[34]) -> int {
         int best = -1;
@@ -758,6 +780,27 @@ PrivateDistanceResult compute_private_distances(
         return best >= 0 ? (2 - best) : INF;
     };
 
+    // An edit changes at most one threshold count per eligible group.
+    int distinct = 0, pairs = 0, orphan_types = 0, orphan_pairs = 0;
+    bool all_orphans_available = true, orphan_pair_possible = false;
+    // Count ranks with room for a kan and at least k copies in hand (k = 0..4).
+    std::array<int, 5> quad_counts{};
+    for (int t = 0; t < 34; ++t) {
+        if (meld_count == 0) {
+            distinct += hand34[t] >= 1;
+            pairs += hand34[t] >= 2;
+            if (is_orphan(t)) {
+                all_orphans_available &= capacity[t] >= 1;
+                orphan_pair_possible |= capacity[t] >= 2;
+                orphan_types += hand34[t] >= 1;
+                orphan_pairs += hand34[t] >= 2;
+            }
+        }
+        if (capacity[t] == 4) {
+            for (int k = 0; k <= hand34[t]; ++k) ++quad_counts[k];
+        }
+    }
+
     // Evaluate all 16 families for one hand (delta == 0 -> seat, or single-tile edit at `tile`).
     auto eval_lane = [&](int tile, int delta) -> std::array<int, NUM_DISTANCE_FAMILIES> {
         std::array<int, NUM_DISTANCE_FAMILIES> out{};
@@ -768,6 +811,9 @@ PrivateDistanceResult compute_private_distances(
         if (delta != 0) h[tile] += delta;
         const int g = (delta == 0) ? 3 : group_of(tile);
 
+        const int threshold = std::max(h[tile], hand34[tile]);
+        const int distinct_delta = threshold == 1 ? delta : 0;
+        const int pair_delta = threshold == 2 ? delta : 0;
         const int rank = tile % 9;
         const bool manzu = is_3p && g == 0;
         const Rows local_norm = g < 3
@@ -785,12 +831,7 @@ PrivateDistanceResult compute_private_distances(
 
         // 1. Chiitoi
         if (meld_count == 0) {
-            int k1 = 0, k2 = 0;
-            for (int t = 0; t < 34; ++t) {
-                k1 += (h[t] >= 1);
-                k2 += (h[t] >= 2);
-            }
-            out[1] = 7 - k2 + std::max(7 - k1, 0);
+            out[1] = 7 - (pairs + pair_delta) + std::max(7 - (distinct + distinct_delta), 0);
         }
 
         // 2. Tanyao
@@ -921,20 +962,10 @@ PrivateDistanceResult compute_private_distances(
             int yk = INF;
 
             // 15.1 Kokushi musou (respecting owned-copy capacity such as Sanma kita)
-            if (meld_count == 0) {
-                bool cap_all_1 = true, cap_any_2 = false;
-                int ok = 0, op = 0;
-                for (int t = 0; t < 34; ++t) {
-                    if (is_orphan(t)) {
-                        cap_all_1 &= (capacity[t] >= 1);
-                        cap_any_2 |= (capacity[t] >= 2);
-                        ok += (h[t] > 0);
-                        op += (h[t] >= 2);
-                    }
-                }
-                if (cap_all_1 && cap_any_2) {
-                    yk = std::min(yk, 14 - ok - (op > 0 ? 1 : 0));
-                }
+            if (meld_count == 0 && all_orphans_available && orphan_pair_possible) {
+                const int types = orphan_types + (is_orphan(tile) ? distinct_delta : 0);
+                const int heads = orphan_pairs + (is_orphan(tile) ? pair_delta : 0);
+                yk = std::min(yk, 14 - types - (heads > 0));
             }
 
             // 15.2 Suuankou
@@ -989,7 +1020,8 @@ PrivateDistanceResult compute_private_distances(
 
             // 15.5 Tsuuiisou (standard + 7 honor pairs)
             if (honors_only_melds) {
-                yk = std::min(yk, PungCounts(h + 27, capacity.data() + 27, 7).with_pair(num_sets));
+                const Rows& honors = g == 3 ? local_norm : base_norm[3];
+                yk = std::min(yk, honors.cost[num_sets][1]);
                 if (meld_count == 0) {
                     int h7p = 0;
                     for (int t = 27; t < 34; ++t) h7p += std::max(2 - h[t], 0);
@@ -999,28 +1031,15 @@ PrivateDistanceResult compute_private_distances(
 
             // 15.6 Chinroutou
             if (term_melds_ok) {
-                yk = std::min(yk, PungCounts(h, capacity.data(), 34, mask_term).with_pair(num_sets));
+                const int terminals = delta != 0 && is_terminal(tile)
+                    ? PungCounts(h, capacity.data(), 34, mask_term).with_pair(num_sets) : base_terminal;
+                yk = std::min(yk, terminals);
             }
 
             // 15.7 Ryuuiisou
             if (green_melds_ok) {
-                int gh[6], gc[6];
-                for (int i = 0; i < 6; ++i) {
-                    gh[i] = h[GREEN_TILES[i]];
-                    gc[i] = capacity[GREEN_TILES[i]];
-                }
-                for (int r = 0; r <= num_sets; ++r) {
-                    if (r > gc[0] || r > gc[1] || r > gc[2]) break;
-                    const int miss = std::max(r - gh[0], 0) + std::max(r - gh[1], 0) + std::max(r - gh[2], 0);
-                    int rgh[6], rgc[6];
-                    for (int i = 0; i < 6; ++i) {
-                        const int use = (i < 3) ? r : 0;
-                        rgh[i] = std::max(gh[i] - use, 0);
-                        rgc[i] = gc[i] - use;
-                    }
-                    const int rem = PungCounts(rgh, rgc, 6).with_pair(num_sets - r);
-                    yk = std::min(yk, miss + rem);
-                }
+                const int green = delta != 0 && is_green(tile) ? green_cost(h) : base_green;
+                yk = std::min(yk, green);
             }
 
             // 15.8 Chuuren poutou
@@ -1032,29 +1051,16 @@ PrivateDistanceResult compute_private_distances(
             }
 
             // 15.9 Suukantsu (no chi)
-            if (!chi_any) {
+            if (!chi_any && quad_counts[0] > num_sets) {
                 int kakan_miss = 0;
                 for (int m = 0; m < meld_count; ++m) {
                     if (pon_mask[m]) kakan_miss += std::max(1 - h[pon_target[m]], 0);
                 }
-                int n4 = 0, qc1 = 0, qc2 = 0, qc3 = 0, qc4 = 0;
-                for (int t = 0; t < 34; ++t) {
-                    if (capacity[t] == 4) {
-                        ++n4;
-                        qc1 += (h[t] >= 1);
-                        qc2 += (h[t] >= 2);
-                        qc3 += (h[t] >= 3);
-                        qc4 += (h[t] >= 4);
-                    }
-                }
-                if (n4 >= num_sets) {
-                    const int quad_sav = std::min(qc1, num_sets) + std::min(qc2, num_sets) +
-                                         std::min(qc3, num_sets) + std::min(qc4, num_sets);
-                    const int q_pair_sav = (n4 > num_sets) ? ((qc1 > num_sets ? 1 : 0) + (qc2 > num_sets ? 1 : 0)) : -1;
-                    if (q_pair_sav >= 0) {
-                        yk = std::min(yk, kakan_miss + 4 * num_sets + 2 - quad_sav - q_pair_sav);
-                    }
-                }
+                auto counts = quad_counts;
+                if (delta != 0 && capacity[tile] == 4) counts[threshold] += delta;
+                int saved = (counts[1] > num_sets) + (counts[2] > num_sets);
+                for (int k = 1; k <= 4; ++k) saved += std::min(counts[k], num_sets);
+                yk = std::min(yk, kakan_miss + 4 * num_sets + 2 - saved);
             }
 
             out[15] = std::min(yk, INF);
