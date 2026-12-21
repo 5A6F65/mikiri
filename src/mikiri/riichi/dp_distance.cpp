@@ -349,7 +349,7 @@ bool is_complete_suit(const int hand[9]) {
 
 uint64_t compute_wait_mask_capped(const int32_t hand34[34], const int32_t exposed34[34], bool is_3p) {
     uint64_t raw = compute_wait_mask(hand34, is_3p);
-    if (!exposed34) return raw;
+    if (!raw || !exposed34) return raw;
     uint64_t filtered = 0;
     for (int t = 0; t < 34; ++t) {
         if (((raw >> t) & 1ull) && (hand34[t] + exposed34[t] < 4)) {
@@ -381,6 +381,13 @@ uint64_t compute_wait_mask(const int32_t hand34[34], bool is_3p) {
             orphan_tiles += hand34[t];
         }
     }
+    // One draw can repair at most one incomplete suit or honor.
+    // Chiitoi and kokushi musou can still win with several incomplete suits.
+    const int broken = honor_bad + !valid[0] + !valid[1] + !valid[2];
+    const bool can_seven = pairs >= 6;
+    const bool can_orphan = orphan_tiles == 13 && missing <= 1;
+    if (broken > 1 && !can_seven && !can_orphan) return 0;
+
     uint64_t result = 0;
     for (int t = 0; t < 34; ++t) {
         if (is_3p && t >= 1 && t <= 7) continue;
@@ -388,11 +395,13 @@ uint64_t compute_wait_mask(const int32_t hand34[34], bool is_3p) {
         bool normal = false;
         if (t < 27) {
             const int s = t / 9;
-            int tmp[9];
-            std::memcpy(tmp, hand34 + 9 * s, sizeof(tmp));
-            ++tmp[t % 9];
-            normal = is_complete_suit(tmp) && valid[(s + 1) % 3] && valid[(s + 2) % 3] && honor_bad == 0 &&
-                     suit_heads - (sizes[s] % 3 == 2) + ((sizes[s] + 1) % 3 == 2) + honor_pairs == 1;
+            if (honor_bad == 0 && valid[(s + 1) % 3] && valid[(s + 2) % 3] && sizes[s] % 3 != 0 &&
+                suit_heads - (sizes[s] % 3 == 2) + ((sizes[s] + 1) % 3 == 2) + honor_pairs == 1) {
+                int tmp[9];
+                std::memcpy(tmp, hand34 + 9 * s, sizeof(tmp));
+                ++tmp[t % 9];
+                normal = is_complete_suit(tmp);
+            }
         } else {
             const int next = hand34[t] + 1;
             normal = valid[0] && valid[1] && valid[2] && next != 1 && next != 4 &&

@@ -171,6 +171,20 @@ def test_sanankou_overlapping_run(lib: MikiriLibrary) -> None:
     assert rows[9, 13] == 0
 
 
+def test_waits_with_incomplete_suits(lib: MikiriLibrary) -> None:
+    orphans = [0, 8, 9, 17, 18, 26, *range(27, 34)]
+    for tiles, winning in [
+        (orphans, orphans),
+        (orphans[:-1] + [0], [33]),
+        ([0, 8, 9, 17, 18, 26] * 2 + [33], [33]),
+        ([9, 10, 11, 12, 13, 14, 18, 19, 20, 22, 23, 27, 27], [21, 24]),
+    ]:
+        expected = sum(1 << t for t in winning)
+        _, _, current = private_distances(lib, tiles)
+        _, _, discards = private_distances(lib, tiles + [32])
+        assert current[34] == discards[32] == expected
+
+
 def test_kuikae_after_chi(four_player: MikiriModelHandle) -> None:
     # Kuikae after chi of 123m on 1m (with extra 1m & 4m in hand): both 1m and 4m discards forbidden.
     sess_k = four_player.new_mjai_session(seat = 1, **FOUR_PLAYER_INPUTS)
