@@ -70,80 +70,47 @@ inline int group_of(int tile) {
     return tile < 27 ? tile / 9 : 3;
 }
 
+// Count ranks with room for a pung and at least k copies in hand (k = 1..3).
+// Ranks with capacity 2 can still supply the pair.
+struct PungCounts {
+    int n3 = 0, c1 = 0, c2 = 0, c3 = 0, best_cap2 = -1;
+
+    PungCounts(const int* hand, const int* cap, int len, const bool* mask = nullptr) {
+        for (int r = 0; r < len; ++r) {
+            if (mask && !mask[r]) continue;
+            if (cap[r] >= 3) {
+                ++n3;
+                c1 += (hand[r] >= 1);
+                c2 += (hand[r] >= 2);
+                c3 += (hand[r] >= 3);
+            } else if (cap[r] == 2) {
+                best_cap2 = std::max(best_cap2, std::min(hand[r], 2));
+            }
+        }
+    }
+
+    int pungs(int k) const {
+        if (n3 < k) return INF;
+        return 3 * k - std::min(c1, k) - std::min(c2, k) - std::min(c3, k);
+    }
+
+    // Exact missing-tile cost for `k` pungs and one pair over the eligible ranks.
+    int with_pair(int k) const {
+        const int pair3 = n3 > k ? int(c1 > k) + int(c2 > k) : -1;
+        const int best_pair = std::max(pair3, best_cap2);
+        if (n3 < k || best_pair < 0) return INF;
+        return pungs(k) + 2 - best_pair;
+    }
+};
+
 // Capacity-aware pung/pair DP over `len` ranks (up to 9).
 Rows pung_dp(const int* hand, const int* cap, int len) {
-    int n3 = 0, n2_only = 0, c1 = 0, c2 = 0, c3 = 0, best_cap2 = -1;
-    for (int r = 0; r < len; ++r) {
-        if (cap[r] >= 3) {
-            ++n3;
-            c1 += (hand[r] >= 1);
-            c2 += (hand[r] >= 2);
-            c3 += (hand[r] >= 3);
-        } else if (cap[r] == 2) {
-            ++n2_only;
-            best_cap2 = std::max(best_cap2, std::min(hand[r], 2));
-        }
-    }
-    Rows res = inf_rows();
+    const PungCounts counts(hand, cap, len);
+    Rows res;
     for (int k = 0; k <= 4; ++k) {
-        if (n3 < k) continue;
-        const int pung_sav = std::min(c1, k) + std::min(c2, k) + std::min(c3, k);
-        res.cost[k][0] = std::min(3 * k - pung_sav, INF);
-        const int pair3 = (n3 > k) ? ((c1 > k ? 1 : 0) + (c2 > k ? 1 : 0)) : -1;
-        const int pair2 = (n2_only > 0) ? best_cap2 : -1;
-        const int best_pair = std::max(pair3, pair2);
-        if (best_pair >= 0) {
-            res.cost[k][1] = std::min(3 * k + 2 - pung_sav - best_pair, INF);
-        }
+        res.cost[k] = {counts.pungs(k), counts.with_pair(k)};
     }
     return res;
-}
-
-// Exact missing-tile cost for `num_sets` pungs and one pair under `cap` over `len` tiles.
-int pung_pair_cost(const int* hand, const int* cap, int len, int num_sets) {
-    int n3 = 0, n2_only = 0, c1 = 0, c2 = 0, c3 = 0, best_cap2 = -1;
-    for (int r = 0; r < len; ++r) {
-        if (cap[r] >= 3) {
-            ++n3;
-            c1 += (hand[r] >= 1);
-            c2 += (hand[r] >= 2);
-            c3 += (hand[r] >= 3);
-        } else if (cap[r] == 2) {
-            ++n2_only;
-            best_cap2 = std::max(best_cap2, std::min(hand[r], 2));
-        }
-    }
-    if (n3 < num_sets) return INF;
-    const int pung_sav = std::min(c1, num_sets) + std::min(c2, num_sets) + std::min(c3, num_sets);
-    const int pair3 = (n3 > num_sets) ? ((c1 > num_sets ? 1 : 0) + (c2 > num_sets ? 1 : 0)) : -1;
-    const int pair2 = (n2_only > 0) ? best_cap2 : -1;
-    const int best_pair = std::max(pair3, pair2);
-    if (best_pair < 0) return INF;
-    return std::min(3 * num_sets + 2 - pung_sav - best_pair, INF);
-}
-
-// Exact missing-tile cost for `num_sets` pungs and one pair over a masked subset of 34 tiles.
-int pung_pair_cost_masked(const int hand[34], const int cap[34], const bool mask[34], int num_sets) {
-    int n3 = 0, n2_only = 0, c1 = 0, c2 = 0, c3 = 0, best_cap2 = -1;
-    for (int t = 0; t < 34; ++t) {
-        if (!mask[t]) continue;
-        if (cap[t] >= 3) {
-            ++n3;
-            c1 += (hand[t] >= 1);
-            c2 += (hand[t] >= 2);
-            c3 += (hand[t] >= 3);
-        } else if (cap[t] == 2) {
-            ++n2_only;
-            best_cap2 = std::max(best_cap2, std::min(hand[t], 2));
-        }
-    }
-    if (n3 < num_sets) return INF;
-    const int pung_sav = std::min(c1, num_sets) + std::min(c2, num_sets) + std::min(c3, num_sets);
-    const int pair3 = (n3 > num_sets) ? ((c1 > num_sets ? 1 : 0) + (c2 > num_sets ? 1 : 0)) : -1;
-    const int pair2 = (n2_only > 0) ? best_cap2 : -1;
-    const int best_pair = std::max(pair3, pair2);
-    if (best_pair < 0) return INF;
-    return std::min(3 * num_sets + 2 - pung_sav - best_pair, INF);
 }
 
 // A draw can save at most one tile and a discard can cost at most one.
@@ -751,9 +718,8 @@ PrivateDistanceResult compute_private_distances(
     }
 
     // Whole-hand masks and meld eligibility flags for yakuman & shousangen.
-    bool mask_all[34], mask_term[34], mask_non_drg[34], mask_non_wind[34];
+    bool mask_term[34], mask_non_drg[34], mask_non_wind[34];
     for (int t = 0; t < 34; ++t) {
-        mask_all[t] = true;
         mask_term[t] = is_terminal(t);
         mask_non_drg[t] = (t < 31);
         mask_non_wind[t] = (t < 27 || t >= 31);
@@ -862,7 +828,8 @@ PrivateDistanceResult compute_private_distances(
         }
 
         // Shared capacity-exact all-pung + pair cost (used by toitoi, sanankou, suuankou).
-        const int pure_cost = pung_pair_cost_masked(h, capacity.data(), mask_all, num_sets);
+        const PungCounts pungs(h, capacity.data(), 34);
+        const int pure_cost = pungs.with_pair(num_sets);
 
         // 7. Toitoi
         if (toitoi_allowed) out[7] = pure_cost;
@@ -899,14 +866,16 @@ PrivateDistanceResult compute_private_distances(
                         const int t0 = 9 * s + start;
                         if (capacity[t0] < 1 || capacity[t0 + 1] < 1 || capacity[t0 + 2] < 1) continue;
                         const int miss = (h[t0] == 0 ? 1 : 0) + (h[t0 + 1] == 0 ? 1 : 0) + (h[t0 + 2] == 0 ? 1 : 0);
-                        int rem_h[34], rem_c[34];
-                        std::memcpy(rem_h, h, sizeof(rem_h));
-                        std::memcpy(rem_c, capacity.data(), sizeof(rem_c));
+                        // In a closed hand, each available suited rank has capacity 4.
+                        // Reserving one copy still leaves room for a pung.
+                        PungCounts rem = pungs;
                         for (int off = 0; off < 3; ++off) {
-                            rem_h[t0 + off] = std::max(rem_h[t0 + off] - 1, 0);
-                            --rem_c[t0 + off];
+                            const int copies = h[t0 + off];
+                            rem.c1 -= (copies == 1);
+                            rem.c2 -= (copies == 2);
+                            rem.c3 -= (copies == 3);
                         }
-                        const int rem_cost = pung_pair_cost_masked(rem_h, rem_c, mask_all, k_rem);
+                        const int rem_cost = rem.with_pair(k_rem);
                         best_sa = std::min(best_sa, std::min(miss + rem_cost, INF));
                     }
                 }
@@ -1011,7 +980,7 @@ PrivateDistanceResult compute_private_distances(
 
             // 15.5 Tsuuiisou (standard + 7 honor pairs)
             if (honors_only_melds) {
-                yk = std::min(yk, pung_pair_cost(h + 27, capacity.data() + 27, 7, num_sets));
+                yk = std::min(yk, PungCounts(h + 27, capacity.data() + 27, 7).with_pair(num_sets));
                 if (meld_count == 0) {
                     int h7p = 0;
                     for (int t = 27; t < 34; ++t) h7p += std::max(2 - h[t], 0);
@@ -1021,7 +990,7 @@ PrivateDistanceResult compute_private_distances(
 
             // 15.6 Chinroutou
             if (term_melds_ok) {
-                yk = std::min(yk, pung_pair_cost_masked(h, capacity.data(), mask_term, num_sets));
+                yk = std::min(yk, PungCounts(h, capacity.data(), 34, mask_term).with_pair(num_sets));
             }
 
             // 15.7 Ryuuiisou
@@ -1040,7 +1009,7 @@ PrivateDistanceResult compute_private_distances(
                         rgh[i] = std::max(gh[i] - use, 0);
                         rgc[i] = gc[i] - use;
                     }
-                    const int rem = pung_pair_cost(rgh, rgc, 6, num_sets - r);
+                    const int rem = PungCounts(rgh, rgc, 6).with_pair(num_sets - r);
                     yk = std::min(yk, miss + rem);
                 }
             }

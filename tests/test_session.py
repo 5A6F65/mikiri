@@ -164,6 +164,13 @@ def test_sanshoku_doukou_with_open_kan(lib: MikiriLibrary) -> None:
     assert (seat[11], rows[27, 11], rows[31, 11]) == (10, 10, 10)
 
 
+def test_sanankou_overlapping_run(lib: MikiriLibrary) -> None:
+    # The fourth 1p completes 123p without breaking 111p.
+    rows, seat, _ = private_distances(lib, [9, 9, 9, 10, 11, 18, 18, 18, 27, 27, 27, 31, 31])
+    assert seat[13] == 1
+    assert rows[9, 13] == 0
+
+
 def test_kuikae_after_chi(four_player: MikiriModelHandle) -> None:
     # Kuikae after chi of 123m on 1m (with extra 1m & 4m in hand): both 1m and 4m discards forbidden.
     sess_k = four_player.new_mjai_session(seat = 1, **FOUR_PLAYER_INPUTS)
