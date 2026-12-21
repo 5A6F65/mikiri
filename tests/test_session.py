@@ -97,6 +97,49 @@ def test_malformed_calls_and_seats(lib: MikiriLibrary, four_player: MikiriModelH
         lib.riichi_private_distances(zero_hand, bad_chi, meld_count = 1, seat_wind = 0, round_wind = 0, is_3p = False)
 
 
+def private_distances(lib: MikiriLibrary, tiles: list[int], *melds: int, is_3p: bool = False):
+    hand = np.bincount(tiles, minlength = 34)
+    packed = np.array(list(melds) + [65535] * (4 - len(melds)), dtype = np.uint16)
+    return lib.riichi_private_distances(hand, packed, len(melds), 0, 0, is_3p = is_3p)
+
+
+def test_peikou_with_closed_kan(lib: MikiriLibrary) -> None:
+    # Completing 12p repeats 123p. Completing 45p does not.
+    kan = (37 + 17) | (17 << 7)
+    tiles = [9, 10, 11, 24, 25, 26, 27, 27]
+    for partial, draw, before, after in [([9, 10], 11, 1, 0), ([12, 13], 14, 3, 3)]:
+        rows, seat, _ = private_distances(lib, tiles + partial, kan, is_3p = True)
+        np.testing.assert_array_equal(seat[[0, 12]], [1, before])
+        np.testing.assert_array_equal(rows[draw, [0, 12]], [0, after])
+
+
+def test_tanyao_and_peikou_with_two_closed_kans(lib: MikiriLibrary) -> None:
+    # 34p 345s 77s. Closed kans of 2p and 5p block both ends of 34p.
+    kans = [(37 + t) | (t << 7) for t in (10, 13)]
+    _, seat, _ = private_distances(lib, [11, 12, 20, 21, 22, 24, 24], *kans)
+    assert (seat[2], seat[12]) == (2, 3)
+
+
+@pytest.mark.parametrize("is_3p,discard", [(True, False), (False, True)])
+def test_single_tile_distances_match_recomputation(lib: MikiriLibrary, is_3p: bool, discard: bool) -> None:
+    # 1122334455667p has several equally cheap decompositions.
+    tiles = [9, 10, 11, 12, 13, 14] * 2 + [15] + ([17] if discard else [])
+    rows, _, _ = private_distances(lib, tiles, is_3p = is_3p)
+    for t in range(34):
+        if (is_3p and 1 <= t <= 7) or (discard and t not in tiles):
+            np.testing.assert_array_equal(rows[t], -1)
+            continue
+        edited = tiles.copy()
+        if discard:
+            edited.remove(t)
+        else:
+            edited.append(t)
+        _, seat, _ = private_distances(lib, edited, is_3p = is_3p)
+        # The offset follows the original hand. Unreachable stays 18.
+        expected = np.where(seat == 18, 18, seat + (9 if discard else -9))
+        np.testing.assert_array_equal(rows[t], expected, err_msg = f"tile {t}")
+
+
 def test_kuikae_after_chi(four_player: MikiriModelHandle) -> None:
     # Kuikae after chi of 123m on 1m (with extra 1m & 4m in hand): both 1m and 4m discards forbidden.
     sess_k = four_player.new_mjai_session(seat = 1, **FOUR_PLAYER_INPUTS)

@@ -205,162 +205,126 @@ std::array<int, 3> pung_pair_01_triple(const int* h, const int* c, int len) {
     return {tbl.cost[0][1], tbl.cost[1][0], tbl.cost[1][1]};
 }
 
-constexpr int ST_SIZE = 5 * 5 * 5 * 2;
-inline int st_idx(int c1, int c2, int sets, int pair) {
-    return (((c1 * 5 + c2) * 5 + sets) * 2 + pair);
+// A draw can save at most one tile and a discard can cost at most one.
+// A more expensive decomposition can at best tie after a single edit.
+// Keep draws that save a tile and discards that preserve the cost on any cheapest path.
+struct SuitCost {
+    uint8_t cost = INF;
+    uint16_t favorable = 0;
+
+    void relax(int candidate, uint16_t ranks) {
+        if (candidate < cost) {
+            cost = static_cast<uint8_t>(candidate);
+            favorable = ranks;
+        } else if (candidate == cost) {
+            favorable |= ranks;
+        }
+    }
+
+    int edited(int tile, int delta) const {
+        if (cost == INF || delta == 0) return cost;
+        const bool good = (favorable >> tile) & 1;
+        if (delta > 0) return good ? cost - 1 : cost;
+        return good ? cost : cost + 1;
+    }
+};
+
+struct SuitRows {
+    std::array<std::array<SuitCost, 2>, 5> entries{};
+
+    Rows rows(int rank = 0, int delta = 0) const {
+        Rows result;
+        for (int sets = 0; sets <= 4; ++sets) {
+            for (int pair = 0; pair <= 1; ++pair) {
+                result.cost[sets][pair] = entries[sets][pair].edited(rank, delta);
+            }
+        }
+        return result;
+    }
+};
+
+// The two carries sum to at most `sets`.
+// This gives 1, 3, 6, 10 and 15 carry combinations for 0..4 melds.
+constexpr int ST_SIZE = 35;
+inline int st_idx(int c1, int c2, int sets) {
+    constexpr int offset[] = {0, 1, 4, 10, 20};
+    const int carry = c1 + c2;
+    return offset[sets] + carry * (carry + 1) / 2 + c1;
 }
+
+enum class SuitMode { Standard, WithPeikou, WithPeikouAndPinfu };
+
+struct SuitResult {
+    SuitRows normal, duplicate, pinfu;
+};
 
 // Exact physical 9-rank suit DP enforcing target[r] <= cap[r] for all r in 0..8, sets <= max_sets.
-Rows physical_suit_dp(const int hand[9], const int cap[9], bool allow_pung, int max_sets = 4) {
-    std::array<uint8_t, ST_SIZE> cur, nxt;
-    cur.fill(INF);
-    cur[st_idx(0, 0, 0, 0)] = 0;
+template <SuitMode mode>
+SuitResult suit_dp(const int hand[9], const int cap[9], int max_sets, bool discard) {
+    struct State {
+        SuitCost any, dup, seq;
+    };
+    using PairStates = std::array<State, 2>;
+    std::array<PairStates, ST_SIZE> layer[2]{};
+    State& start = layer[0][st_idx(0, 0, 0)][0];
+    start.any.cost = start.seq.cost = 0;
 
     for (int r = 0; r < 9; ++r) {
-        nxt.fill(INF);
+        const auto& cur = layer[r % 2];
+        auto& nxt = layer[(r + 1) % 2];
+        nxt.fill({});
         const int hr = hand[r];
         const int cr = cap[r];
-        const int max_s = (r <= 6) ? max_sets : 0;
-        for (int c1 = 0; c1 <= max_sets; ++c1) {
-            for (int c2 = 0; c2 <= max_sets - c1; ++c2) {
-                const int carry = c1 + c2;
-                if (carry > cr) continue;
-                for (int sets = carry; sets <= max_sets; ++sets) {
-                    for (int pair = 0; pair <= 1; ++pair) {
-                        const uint8_t base = cur[st_idx(c1, c2, sets, pair)];
-                        if (base >= INF) continue;
-                        const int rem_sets = max_sets - sets;
-                        const int max_pung = allow_pung ? std::min(1, rem_sets) : 0;
-                        const int max_pair = 1 - pair;
-                        for (int pg = 0; pg <= max_pung; ++pg) {
-                            const int s_lim = std::min(max_s, rem_sets - pg);
-                            for (int pr = 0; pr <= max_pair; ++pr) {
-                                const int base_need = carry + 3 * pg + 2 * pr;
-                                if (base_need > cr) continue;
-                                const int s_cap = std::min(s_lim, cr - base_need);
-                                for (int s = 0; s <= s_cap; ++s) {
-                                    const int need = base_need + s;
-                                    const int add = need > hr ? (need - hr) : 0;
-                                    const uint8_t nc = static_cast<uint8_t>(std::min<int>(INF, base + add));
-                                    const int ni = st_idx(s, c1, sets + pg + s, pair + pr);
-                                    if (nc < nxt[ni]) nxt[ni] = nc;
-                                }
-                            }
+        const int max_s = r <= 6 ? std::min(cap[r + 1], cap[r + 2]) : 0;
+        auto advance = [&](const State& from, State& to, int need, int runs, int pungs) {
+            const int add = std::max(need - hr, 0);
+            const bool favorable = discard ? need < hr : need > hr;
+            const uint16_t bit = favorable ? (1u << r) : 0;
+            to.any.relax(from.any.cost + add, from.any.favorable | bit);
+            if constexpr (mode != SuitMode::Standard) {
+                // Peikou requires at least one duplicate sequence (runs >= 2 at some rank r <= 6).
+                const SuitCost& prev = runs >= 2 ? from.any : from.dup;
+                to.dup.relax(prev.cost + add, prev.favorable | bit);
+            }
+            if (mode == SuitMode::WithPeikouAndPinfu && pungs == 0) {
+                to.seq.relax(from.seq.cost + add, from.seq.favorable | bit);
+            }
+        };
+        for (int sets = 0; sets <= max_sets; ++sets) {
+            const int rem_sets = max_sets - sets;
+            for (int carry = 0; carry <= std::min(sets, cr); ++carry) {
+                const int max_pung = std::min(rem_sets, (cr - carry) / 3);
+                for (int c1 = 0; c1 <= carry; ++c1) {
+                    const int c2 = carry - c1;
+                    const auto& base = cur[st_idx(c1, c2, sets)];
+                    // A state with a pair can always drop it and stay within capacity.
+                    if (base[0].any.cost == INF) continue;
+                    for (int pg = 0; pg <= max_pung; ++pg) {
+                        const int base_need = carry + 3 * pg;
+                        const int s_lim = std::min({max_s, rem_sets - pg, cr - base_need});
+                        for (int s = 0; s <= s_lim; ++s) {
+                            const int need = base_need + s;
+                            auto& next = nxt[st_idx(s, c1, sets + pg + s)];
+                            advance(base[0], next[0], need, s, pg);
+                            advance(base[1], next[1], need, s, pg);
+                            if (need + 2 <= cr) advance(base[0], next[1], need + 2, s, pg);
                         }
                     }
                 }
             }
         }
-        cur = nxt;
     }
 
-    Rows res = inf_rows();
+    SuitResult result;
     for (int sets = 0; sets <= max_sets; ++sets) {
-        res.cost[sets][0] = cur[st_idx(0, 0, sets, 0)];
-        res.cost[sets][1] = cur[st_idx(0, 0, sets, 1)];
-    }
-    return res;
-}
-
-// Physical suit DP requiring at least one duplicate sequence (seq_start >= 2 at some rank r <= 6).
-Rows physical_duplicate_dp(const int hand[9], const int cap[9], int max_sets = 4) {
-    std::array<uint8_t, ST_SIZE * 2> cur, nxt;
-    cur.fill(INF);
-    cur[st_idx(0, 0, 0, 0) * 2 + 0] = 0;
-
-    for (int r = 0; r < 9; ++r) {
-        nxt.fill(INF);
-        const int hr = hand[r];
-        const int cr = cap[r];
-        const int max_s = (r <= 6) ? max_sets : 0;
-        for (int c1 = 0; c1 <= max_sets; ++c1) {
-            for (int c2 = 0; c2 <= max_sets - c1; ++c2) {
-                const int carry = c1 + c2;
-                if (carry > cr) continue;
-                for (int sets = carry; sets <= max_sets; ++sets) {
-                    for (int pair = 0; pair <= 1; ++pair) {
-                        for (int dup = 0; dup <= 1; ++dup) {
-                            const uint8_t base = cur[st_idx(c1, c2, sets, pair) * 2 + dup];
-                            if (base >= INF) continue;
-                            const int rem_sets = max_sets - sets;
-                            const int max_pung = std::min(1, rem_sets);
-                            const int max_pair = 1 - pair;
-                            for (int pg = 0; pg <= max_pung; ++pg) {
-                                const int s_lim = std::min(max_s, rem_sets - pg);
-                                for (int pr = 0; pr <= max_pair; ++pr) {
-                                    const int base_need = carry + 3 * pg + 2 * pr;
-                                    if (base_need > cr) continue;
-                                    const int s_cap = std::min(s_lim, cr - base_need);
-                                    for (int s = 0; s <= s_cap; ++s) {
-                                        const int need = base_need + s;
-                                        const int add = need > hr ? (need - hr) : 0;
-                                        const int ndup = dup | (s >= 2 ? 1 : 0);
-                                        const uint8_t nc = static_cast<uint8_t>(std::min<int>(INF, base + add));
-                                        const int ni = st_idx(s, c1, sets + pg + s, pair + pr) * 2 + ndup;
-                                        if (nc < nxt[ni]) nxt[ni] = nc;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        for (int pair = 0; pair <= 1; ++pair) {
+            const State& end = layer[1][st_idx(0, 0, sets)][pair];
+            result.normal.entries[sets][pair] = end.any;
+            if constexpr (mode != SuitMode::Standard) result.duplicate.entries[sets][pair] = end.dup;
+            if constexpr (mode == SuitMode::WithPeikouAndPinfu) result.pinfu.entries[sets][pair] = end.seq;
         }
-        cur = nxt;
     }
-
-    Rows res = inf_rows();
-    for (int sets = 2; sets <= max_sets; ++sets) {
-        res.cost[sets][0] = cur[st_idx(0, 0, sets, 0) * 2 + 1];
-        res.cost[sets][1] = cur[st_idx(0, 0, sets, 1) * 2 + 1];
-    }
-    return res;
-}
-
-// Unrestricted tanyao DP.
-Rows unrestricted_tanyao_suit_dp(const int hand[9]) {
-    std::array<uint8_t, ST_SIZE> cur, nxt;
-    cur.fill(INF);
-    cur[st_idx(0, 0, 0, 0)] = 0;
-
-    for (int idx = 0; idx < 7; ++idx) {
-        nxt.fill(INF);
-        const int hr = hand[idx + 1];
-        const int max_s = (idx <= 4) ? 4 : 0;
-        for (int c1 = 0; c1 <= 4; ++c1) {
-            for (int c2 = 0; c2 <= 4 - c1; ++c2) {
-                const int carry = c1 + c2;
-                for (int sets = carry; sets <= 4; ++sets) {
-                    for (int pair = 0; pair <= 1; ++pair) {
-                        const uint8_t base = cur[st_idx(c1, c2, sets, pair)];
-                        if (base >= INF) continue;
-                        const int rem_sets = 4 - sets;
-                        const int max_pair = 1 - pair;
-                        for (int pg = 0; pg <= rem_sets; ++pg) {
-                            const int s_lim = std::min(max_s, rem_sets - pg);
-                            for (int pr = 0; pr <= max_pair; ++pr) {
-                                for (int s = 0; s <= s_lim; ++s) {
-                                    const int need = carry + 3 * pg + 2 * pr + s;
-                                    const int add = need > hr ? (need - hr) : 0;
-                                    const uint8_t nc = static_cast<uint8_t>(std::min<int>(INF, base + add));
-                                    const int ni = st_idx(s, c1, sets + pg + s, pair + pr);
-                                    if (nc < nxt[ni]) nxt[ni] = nc;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        cur = nxt;
-    }
-
-    Rows res = inf_rows();
-    for (int sets = 0; sets <= 4; ++sets) {
-        res.cost[sets][0] = cur[st_idx(0, 0, sets, 0)];
-        res.cost[sets][1] = cur[st_idx(0, 0, sets, 1)];
-    }
-    return res;
+    return result;
 }
 
 // Capacity-exact outside wing DP (11 legal (runs, pung, pair) choices for {terminal, mid, inner}).
@@ -593,79 +557,57 @@ PrivateDistanceResult compute_private_distances(
     for (int t = 0; t < 34; ++t) {
         capacity[t] = (is_3p && t >= 1 && t <= 7) ? 0 : std::max(4 - owned[t], 0);
     }
-    std::array<bool, 3> suit_blocked = {false, false, false};
-    for (int s = 0; s < 3; ++s) {
-        if (is_3p && s == 0) continue;
-        for (int r = 0; r < 9; ++r) {
-            if (capacity[9 * s + r] < 4) suit_blocked[s] = true;
-        }
-    }
 
-    auto suit_normal_dp = [&](const int sh[9], int s) -> Rows {
-        if (is_3p && s == 0) return pung_dp(sh, capacity.data(), 9);
-        if (suit_blocked[s]) return physical_suit_dp(sh, capacity.data() + 9 * s, true, 3);
-        constexpr int cap4[9] = {4, 4, 4, 4, 4, 4, 4, 4, 4};
-        return physical_suit_dp(sh, cap4, true, 4);
-    };
-
-    auto suit_tanyao_dp = [&](const int sh[9], int s) -> Rows {
-        if (is_3p && s == 0) {
-            Rows r = inf_rows();
-            r.cost[0][0] = 0;
-            return r;
-        }
-        if (suit_blocked[s]) {
-            int tcap[9] = {
-                0, capacity[9 * s + 1], capacity[9 * s + 2], capacity[9 * s + 3], capacity[9 * s + 4],
-                capacity[9 * s + 5], capacity[9 * s + 6], capacity[9 * s + 7], 0,
-            };
-            return physical_suit_dp(sh, tcap, true, 3);
-        }
-        return unrestricted_tanyao_suit_dp(sh);
-    };
-
-    auto suit_seq_only_dp = [&](const int sh[9], int s) -> Rows {
-        if (is_3p && s == 0) {
-            Rows r = inf_rows();
-            r.cost[0][0] = 0;
-            r.cost[0][1] = std::min(std::max(2 - sh[0], 0), std::max(2 - sh[8], 0));
-            return r;
-        }
-        constexpr int cap4[9] = {4, 4, 4, 4, 4, 4, 4, 4, 4};
-        return physical_suit_dp(sh, cap4, false, 4);
-    };
-
-    auto suit_dup_dp = [&](const int sh[9], int s) -> Rows {
-        if (is_3p && s == 0) return inf_rows();
-        if (suit_blocked[s]) {
-            int dcap[9];
-            for (int r = 0; r < 9; ++r) dcap[r] = (capacity[9 * s + r] < 4) ? 0 : 4;
-            return physical_duplicate_dp(sh, dcap, 3);
-        }
-        constexpr int cap4[9] = {4, 4, 4, 4, 4, 4, 4, 4, 4};
-        return physical_duplicate_dp(sh, cap4, 4);
-    };
+    const bool discard = kind != 0;
+    const bool peikou = closed && num_sets >= 2;
+    std::array<SuitResult, 3> suits{};
+    std::array<SuitRows, 3> tanyao{};
 
     // Base rows across all 4 groups (3 suits + honors).
     std::array<Rows, 4> base_norm{}, base_out{}, base_pinfu{};
     std::array<Rows, 3> base_tan{}, base_dup{};
     std::array<int, 3> base_gates = {INF, INF, INF};
 
+    auto manzu_pinfu = [](const int sh[9]) {
+        Rows r = inf_rows();
+        r.cost[0][0] = 0;
+        r.cost[0][1] = std::min(std::max(2 - sh[0], 0), std::max(2 - sh[8], 0));
+        return r;
+    };
+
     for (int s = 0; s < 3; ++s) {
-        base_norm[s] = suit_normal_dp(hand34 + 9 * s, s);
-        base_out[s] = capped_outside_suit_dp(hand34 + 9 * s, capacity.data() + 9 * s);
-        base_tan[s] = suit_tanyao_dp(hand34 + 9 * s, s);
-        if (meld_count == 0) {
-            base_pinfu[s] = suit_seq_only_dp(hand34 + 9 * s, s);
-            if (!(is_3p && s == 0)) base_gates[s] = gates_cost_suit(hand34 + 9 * s);
-        } else {
-            base_pinfu[s] = inf_rows();
-        }
-        if (closed && num_sets >= 2) {
-            base_dup[s] = suit_dup_dp(hand34 + 9 * s, s);
-        } else {
+        const int* sh = hand34 + 9 * s;
+        const int* cap = capacity.data() + 9 * s;
+        base_out[s] = capped_outside_suit_dp(sh, cap);
+        if (is_3p && s == 0) {
+            base_norm[s] = pung_dp(sh, cap, 9);
             base_dup[s] = inf_rows();
+            base_tan[s] = inf_rows();
+            base_tan[s].cost[0][0] = 0;
+            base_pinfu[s] = meld_count == 0 ? manzu_pinfu(sh) : inf_rows();
+            continue;
         }
+        // Only closed kans can reduce suit capacity without opening the hand.
+        // Standard and peikou share the same per-rank limits.
+        if (meld_count == 0) {
+            suits[s] = suit_dp<SuitMode::WithPeikouAndPinfu>(sh, cap, num_sets, discard);
+        } else if (peikou) {
+            suits[s] = suit_dp<SuitMode::WithPeikou>(sh, cap, num_sets, discard);
+        } else {
+            suits[s] = suit_dp<SuitMode::Standard>(sh, cap, num_sets, discard);
+        }
+        if (tanyao_allowed) {
+            const bool blocked = std::any_of(cap, cap + 9, [](int c) { return c < 4; });
+            int tcap[9]{};
+            // Unrestricted tanyao DP permits all four pungs and the pair at one rank.
+            for (int r = 1; r <= 7; ++r) tcap[r] = blocked ? cap[r] : 14;
+            tanyao[s] = suit_dp<SuitMode::Standard>(sh, tcap, num_sets, discard).normal;
+        }
+        if (meld_count == 0) base_gates[s] = gates_cost_suit(sh);
+        base_norm[s] = suits[s].normal.rows();
+        base_dup[s] = suits[s].duplicate.rows();
+        base_tan[s] = tanyao[s].rows();
+        base_pinfu[s] = suits[s].pinfu.rows();
     }
     base_norm[3] = pung_dp(hand34 + 27, capacity.data() + 27, 7);
     base_out[3] = base_norm[3];
@@ -709,7 +651,7 @@ PrivateDistanceResult compute_private_distances(
     std::array<Rows, 4> dup_other_comp{};
     for (int g = 0; g < 4; ++g) {
         dup_other_comp[g] = inf_rows();
-        if (!(closed && num_sets >= 2)) continue;
+        if (!peikou) continue;
         for (int s = 0; s < 3; ++s) {
             if (s == g || (is_3p && s == 0)) continue;
             int r0 = -1, r1 = -1;
@@ -863,9 +805,11 @@ PrivateDistanceResult compute_private_distances(
         if (delta != 0) h[tile] += delta;
         const int g = (delta == 0) ? 3 : group_of(tile);
 
-        const Rows local_norm = (delta == 0)
-            ? base_norm[3]
-            : (g < 3 ? suit_normal_dp(h + 9 * g, g) : pung_dp(h + 27, capacity.data() + 27, 7));
+        const int rank = tile % 9;
+        const bool manzu = is_3p && g == 0;
+        const Rows local_norm = g < 3
+            ? (manzu ? pung_dp(h, capacity.data(), 9) : suits[g].normal.rows(rank, delta))
+            : (delta == 0 ? base_norm[3] : pung_dp(h + 27, capacity.data() + 27, 7));
         const Rows local_winds = (delta == 0 || g < 3 || tile >= 31)
             ? base_winds
             : pung_dp(h + 27, capacity.data() + 27, 4);
@@ -889,7 +833,7 @@ PrivateDistanceResult compute_private_distances(
         // 2. Tanyao
         if (tanyao_allowed) {
             if (g < 3) {
-                const Rows local_tan = suit_tanyao_dp(h + 9 * g, g);
+                const Rows local_tan = manzu ? base_tan[0] : tanyao[g].rows(rank, delta);
                 out[2] = complete(local_tan, tan_comp[g], num_sets);
             } else {
                 out[2] = complete(base_tan[0], tan_comp[0], num_sets);
@@ -911,7 +855,7 @@ PrivateDistanceResult compute_private_distances(
         // 4. Pinfu
         if (meld_count == 0) {
             if (g < 3) {
-                const Rows local_pf = suit_seq_only_dp(h + 9 * g, g);
+                const Rows local_pf = manzu ? manzu_pinfu(h) : suits[g].pinfu.rows(rank, delta);
                 out[4] = complete(local_pf, pinfu_comps[g], 4);
             } else {
                 const Rows pf_h = (delta == 0) ? base_pinfu[3] : make_pinfu_honors(h + 27);
@@ -974,10 +918,10 @@ PrivateDistanceResult compute_private_distances(
         }
 
         // 12. Peikou
-        if (closed && num_sets >= 2) {
+        if (peikou) {
             int best_pk = complete(local_norm, dup_other_comp[g], num_sets);
             if (g < 3) {
-                const Rows local_dup = suit_dup_dp(h + 9 * g, g);
+                const Rows local_dup = suits[g].duplicate.rows(rank, delta);
                 best_pk = std::min(best_pk, complete(local_dup, norm_comps[g], num_sets));
             }
             out[12] = best_pk;
