@@ -115,6 +115,10 @@ void transposed_scores(const float* query, const float* keys, size_t stride, int
 #endif
         for (int d = 0; d < dim; ++d) {
             const float* row = keys + d * stride + j;
+#if defined(__GNUC__) && __GNUC__ >= 14 && !defined(__FP_FAST_FMAF)
+            // Full unrolling can leave GCC with 16 scalar accumulators.
+#pragma GCC unroll 4
+#endif
             for (int i = 0; i < score_block; ++i) dots[i] += query[d] * row[i];
         }
         for (int i = 0; i < score_block; ++i) scores[j + i] = dots[i] * scale;
