@@ -97,6 +97,130 @@ def test_malformed_calls_and_seats(lib: MikiriLibrary, four_player: MikiriModelH
         lib.riichi_private_distances(zero_hand, bad_chi, meld_count = 1, seat_wind = 0, round_wind = 0, is_3p = False)
 
 
+def private_distances(lib: MikiriLibrary, tiles: list[int], *melds: int, is_3p: bool = False):
+    hand = np.bincount(tiles, minlength = 34)
+    packed = np.array(list(melds) + [65535] * (4 - len(melds)), dtype = np.uint16)
+    return lib.riichi_private_distances(hand, packed, len(melds), 0, 0, is_3p = is_3p)
+
+
+def test_peikou_with_closed_kan(lib: MikiriLibrary) -> None:
+    # Completing 12p repeats 123p. Completing 45p does not.
+    kan = (37 + 17) | (17 << 7)
+    tiles = [9, 10, 11, 24, 25, 26, 27, 27]
+    for partial, draw, before, after in [([9, 10], 11, 1, 0), ([12, 13], 14, 3, 3)]:
+        rows, seat, _ = private_distances(lib, tiles + partial, kan, is_3p = True)
+        np.testing.assert_array_equal(seat[[0, 12]], [1, before])
+        np.testing.assert_array_equal(rows[draw, [0, 12]], [0, after])
+
+
+def test_tanyao_and_peikou_with_two_closed_kans(lib: MikiriLibrary) -> None:
+    # 34p 345s 77s. Closed kans of 2p and 5p block both ends of 34p.
+    kans = [(37 + t) | (t << 7) for t in (10, 13)]
+    _, seat, _ = private_distances(lib, [11, 12, 20, 21, 22, 24, 24], *kans)
+    assert (seat[2], seat[12]) == (2, 3)
+
+
+@pytest.mark.parametrize("is_3p,discard", [(True, False), (False, True)])
+def test_single_tile_distances_match_recomputation(lib: MikiriLibrary, is_3p: bool, discard: bool) -> None:
+    # 1122334455667p has several equally cheap decompositions.
+    tiles = [9, 10, 11, 12, 13, 14] * 2 + [15] + ([17] if discard else [])
+    rows, _, _ = private_distances(lib, tiles, is_3p = is_3p)
+    for t in range(34):
+        if (is_3p and 1 <= t <= 7) or (discard and t not in tiles):
+            np.testing.assert_array_equal(rows[t], -1)
+            continue
+        edited = tiles.copy()
+        if discard:
+            edited.remove(t)
+        else:
+            edited.append(t)
+        _, seat, _ = private_distances(lib, edited, is_3p = is_3p)
+        # The offset follows the original hand. Unreachable stays 18.
+        expected = np.where(seat == 18, 18, seat + (9 if discard else -9))
+        np.testing.assert_array_equal(rows[t], expected, err_msg = f"tile {t}")
+
+
+def test_ittsu_pair_choices_after_chi(lib: MikiriLibrary) -> None:
+    # Open 123p and EEE, concealed 456789p. Only the pair remains.
+    chi = 78 | (9 << 7) | (3 << 13)
+    pon = 75 | (27 << 7) | (1 << 13)
+    for tail, expected in [([31, 32], [10, 10]), ([31, 31], [10, -1])]:
+        rows, _, _ = private_distances(lib, [12, 13, 14, 15, 16, 17] + tail, chi, pon)
+        np.testing.assert_array_equal(rows[[31, 32], 9], expected)
+
+
+def test_sanshoku_doujun_tied_completions(lib: MikiriLibrary) -> None:
+    # 123m 123p 123s EE. The last meld can be a sequence or a pung.
+    forced = [0, 1, 2, 9, 10, 11, 18, 19, 20, 27, 27]
+    for tail, draws in [([21, 22], [20, 23]), ([21, 21], [21, 27])]:
+        rows, _, _ = private_distances(lib, forced + tail)
+        np.testing.assert_array_equal(np.flatnonzero(rows[:, 10] == 0), draws)
+
+
+def test_sanshoku_doukou_with_open_kan(lib: MikiriLibrary) -> None:
+    # Open kan of 4m and 444p 44s EEE PPP. Discarding E or P keeps the wait on 4s.
+    kan = 77 | (3 << 7) | (1 << 13)
+    rows, seat, _ = private_distances(lib, [12] * 3 + [21] * 2 + [27] * 3 + [31] * 3, kan)
+    assert (seat[11], rows[27, 11], rows[31, 11]) == (10, 10, 10)
+
+
+def test_sanankou_overlapping_run(lib: MikiriLibrary) -> None:
+    # The fourth 1p completes 123p without breaking 111p.
+    rows, seat, _ = private_distances(lib, [9, 9, 9, 10, 11, 18, 18, 18, 27, 27, 27, 31, 31])
+    assert seat[13] == 1
+    assert rows[9, 13] == 0
+
+
+def test_waits_with_incomplete_suits(lib: MikiriLibrary) -> None:
+    orphans = [0, 8, 9, 17, 18, 26, *range(27, 34)]
+    for tiles, winning in [
+        (orphans, orphans),
+        (orphans[:-1] + [0], [33]),
+        ([0, 8, 9, 17, 18, 26] * 2 + [33], [33]),
+        ([9, 10, 11, 12, 13, 14, 18, 19, 20, 22, 23, 27, 27], [21, 24]),
+    ]:
+        expected = sum(1 << t for t in winning)
+        _, _, current = private_distances(lib, tiles)
+        _, _, discards = private_distances(lib, tiles + [32])
+        assert current[34] == discards[32] == expected
+
+
+def test_yakuman_single_tile_edits(lib: MikiriLibrary) -> None:
+    # Chuuren poutou, ryuuiisou, tsuuiisou (7 honor pairs) and kokushi musou.
+    for tiles, draw in [
+        ([9] * 3 + list(range(10, 17)) + [17] * 3, 13),
+        ([19, 20, 21, 19, 20] + [23] * 3 + [25] * 3 + [32] * 2, 21),
+        (list(range(27, 33)) * 2 + [33], 33),
+        ([0, 8, 9, 17, 18, 26, *range(27, 34)], 30),
+    ]:
+        rows, seat, _ = private_distances(lib, tiles)
+        assert (seat[15], rows[draw, 15], rows[22, 15]) == (1, 0, 1)
+        rows, seat, _ = private_distances(lib, tiles + [draw])
+        assert (seat[15], rows[draw, 15]) == (9, 10)
+
+
+def test_open_yakuman_pair(lib: MikiriLibrary) -> None:
+    # Complete the pair for chinroutou or tsuuiisou after three pons.
+    for called, pung, pair in [((0, 8, 9), 17, 18), ((27, 28, 33), 30, 32)]:
+        pons = [75 | (t << 7) | (1 << 13) for t in called]
+        rows, seat, _ = private_distances(lib, [pung] * 3 + [pair], *pons)
+        assert (seat[15], rows[pair, 15]) == (1, 0)
+
+
+def test_suukantsu_fourth_copy(lib: MikiriLibrary) -> None:
+    # With three open kans and 444p 6p, drawing 4p leaves only the pair incomplete.
+    kans = [77 | (t << 7) | (1 << 13) for t in (10, 22, 24)]
+    tiles = [12, 12, 12, 14]
+    rows, seat, _ = private_distances(lib, tiles, *kans)
+    assert (seat[15], rows[12, 15]) == (2, 1)
+
+    # The fourth 4p can form a closed kan or upgrade an existing pon.
+    pon = 75 | (12 << 7) | (1 << 13)
+    for hand, melds in [(tiles + [12], kans), ([12, 14], [*kans, pon])]:
+        rows, seat, _ = private_distances(lib, hand, *melds)
+        assert (seat[15], rows[12, 15]) == (10, 11)
+
+
 def test_kuikae_after_chi(four_player: MikiriModelHandle) -> None:
     # Kuikae after chi of 123m on 1m (with extra 1m & 4m in hand): both 1m and 4m discards forbidden.
     sess_k = four_player.new_mjai_session(seat = 1, **FOUR_PLAYER_INPUTS)
